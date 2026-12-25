@@ -1,0 +1,19 @@
+{
+  "description": "RAEL.AI — plataforma de IA com chat multi-provedor, navegador remoto, construtor de sites e gerador de projetos Android.",
+  "engines": {
+    "node": ">=20"
+  },
+  "name": "rael-ai",
+  "optionalDependencies": {
+    "playwright": "^1.66.0"
+  },
+  "private": true,
+  "scripts": {
+    "browser:install": "npm install playwright && npx playwright install chromium",
+    "dev": "node --watch src/server.mjs",
+    "start": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}

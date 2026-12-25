@@ -1,0 +1,1 @@
+{"$comment":"Apenas o frontend estático (public/) vai bem no plano gratuito da Vercel/Cloudflare Pages. O backend com navegador persistente precisa de container/VM (veja Dockerfile e README).","cleanUrls":true,"outputDirectory":"public"}

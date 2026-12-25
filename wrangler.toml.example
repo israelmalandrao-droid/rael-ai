@@ -1,0 +1,6 @@
+# Exemplo Cloudflare Pages (frontend estático). Renomeie para wrangler.toml e ajuste.
+name = "rael-ai"
+compatibility_date = "2024-11-01"
+pages_build_output_dir = "public"
+# Backend/navegador persistente NÃO roda em Workers/Pages: hospede o Dockerfile
+# em um container/VM e aponte a interface para ele (veja README, seção Publicação).
