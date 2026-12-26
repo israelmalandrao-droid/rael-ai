@@ -1,3 +1,50 @@
+# RAEL.AI — Relatório v0.2.2 (26/12/2026)
+
+## Velocidade e identidade (print do Israel: “Tá muito lento pra responder”)
+
+A v0.2.1 finalmente respondeu (“Oi, oi, oi! Tudo bem?” via `gemini-3.6-flash`
+após fallback), mas devagar: tentativas sequenciais nos Flash grandes lotados,
+timeout de 30s até o primeiro pedaço e o modelo salvo alternando entre os dois
+lotados (3.8 ↔ 3.6). A v0.2.2 ataca isso:
+
+- **Lite primeiro**: padrão inicial `gemini-3.5-flash-lite`; cadeia Gemini
+  `3.5-flash-lite → 3.1-flash-lite → 2.5-flash-lite → 3.6-flash → 3.8-flash`.
+  Se o modelo salvo for um Flash grande, a cadeia começa direto nos lite
+  (sem ping-pong); lite salvo vai primeiro; modelo digitado fora da lista vai
+  primeiro, seguido dos lite.
+- **Corrida paralela (hedging)**: se o primeiro modelo não mandar o primeiro
+  pedaço em **4s**, o próximo é disparado em paralelo e quem responder
+  primeiro vence; os demais são cancelados e o texto deles é descartado
+  (nunca duplica — tokens só são entregues do vencedor). Falha (503/429/404)
+  troca na hora, sem espera. **Timeout de 10s** por tentativa até o primeiro
+  pedaço (antes 30s). Botão parar cancela todas as tentativas.
+- **Cooldown de 10 min**: modelo que falhou ou perdeu a corrida por lentidão
+  fica de fora das próximas mensagens — guardado no aparelho
+  (`localStorage`, enviado em `cooldownModels`) e na memória do servidor
+  (chave só por hash, nunca gravada). O modelo rápido que respondeu fica
+  salvo como modelo do usuário.
+- **Identidade**: system prompt padrão em pt-BR — ela se chama **RAEL.AI**,
+  foi criada pelo Israel, responde de forma prestativa, direta e amigável e
+  não inventa capacidades. Vale para Gemini, OpenAI-compatível e Claude.
+- **UI**: indicador “Pensando…” com segundos de espera, “Modelo lotado,
+  trocando para X…” / “O modelo X está demorando. Tentando com Y ao mesmo
+  tempo…”, botão parar mantido.
+
+**Testes:** `npm test` **28/28** (4 novos com provedor fake local: hedging —
+modelo lento de 900ms perde para o próximo em <700ms sem duplicar texto;
+timeout curto de 150ms troca de modelo; cooldown — modelo lotado não é
+pedido de novo na mensagem seguinte, conferido no log do fake; identidade —
+system prompt capturado no pedido ao fake contém RAEL.AI/criada pelo Israel).
+Servidor local: `/api/health` → `version: 0.2.2, byok: true`; presets com
+padrão `gemini-3.5-flash-lite`; home HTTP 200. Sem chave real, nada publicado
+nesta etapa.
+
+**Arquivos alterados em relação à v0.2.1:** `src/providers.mjs`,
+`src/server.mjs`, `public/app.js`, `test/app.test.mjs`, `package.json`,
+`README.md`, `RELATORIO.md`.
+
+---
+
 # RAEL.AI — Relatório v0.2.1 (26/12/2026)
 
 ## Correção do erro 503 no primeiro “Oi”

@@ -4,7 +4,7 @@ Sua IA em português brasileiro: conversa, criação de sites, projeto de aplica
 Android, imagens e navegador da IA. Código real e executável — sem respostas
 simuladas: sem chave configurada, a RAEL.AI avisa o que falta em vez de fingir.
 
-## Como usar (v0.2.1 — simples, sem token)
+## Como usar (v0.2.2 — simples, sem token)
 
 1. Abra a RAEL.AI (no Render: a URL do serviço; local: `http://localhost:3000`).
 2. Toque em **Chave de IA** → **Google Gemini (Grátis)** → **Pegar minha chave
@@ -19,22 +19,31 @@ junto de cada mensagem para a IA responder e o servidor **não grava** a chave.
 Por isso funciona mesmo depois que o servidor gratuito dorme e reinicia, e sem
 precisar de token de administrador. Não compartilhe sua chave com ninguém.
 
-- Modelo padrão do Gemini: `gemini-3.8-flash` (nível gratuito atual), com opções
-  Flash recentes e campo para digitar outro modelo.
-- Se o modelo escolhido não existir na sua chave **ou estiver sobrecarregado**
-  (erro 503/500) ou no limite gratuito (429), a RAEL.AI troca sozinha para os
-  próximos modelos gratuitos equivalentes (Gemini: 3.8-flash → 3.6-flash →
-  3.5-flash-lite → 3.1-flash-lite → 2.5-flash-lite), avisa qual respondeu e
-  deixa esse modelo salvo para a próxima mensagem. Vale também no
+- **Velocidade primeiro**: o modelo padrão do Gemini é o rápido
+  `gemini-3.5-flash-lite`. A cadeia de tentativa começa pelos Flash-Lite
+  gratuitos (3.5 → 3.1 → 2.5-flash-lite) e só usa os Flash grandes
+  (3.6/3.8-flash, que lotam em pico) se os lite falharem — mesmo que o modelo
+  salvo seja um Flash grande, sem ficar alternando entre os dois lotados.
+- Se um modelo estiver sobrecarregado (503/500), no limite gratuito (429),
+  indisponível na chave (404) ou demorar, a RAEL.AI troca sozinha: falha entra
+  o próximo na hora; se o primeiro não mandar o primeiro pedaço em ~4s, o
+  próximo é disparado **em paralelo** e quem responder primeiro vence (os
+  demais são cancelados, sem duplicar texto). Timeout de ~10s por tentativa
+  até o primeiro pedaço. Modelo que falhou/demorou fica **10 min de fora**
+  (cooldown guardado no aparelho e na memória do servidor), e o modelo rápido
+  que respondeu fica salvo para a próxima mensagem. Vale também no
   **Salvar e testar**. Se todos estiverem lotados, aparece o aviso com botão
   **Tentar de novo**.
+- **Identidade**: ela sabe que se chama **RAEL.AI** e foi criada pelo Israel
+  (system prompt em pt-BR, direto e amigável, sem inventar capacidades).
 - Conversas e lista de projetos também ficam no aparelho.
 - Erros aparecem em português simples: chave inválida, modelo indisponível, limite
   do plano gratuito, servidor acordando (com nova tentativa automática).
 
 ## Áreas do app
 
-- **Conversa** — chat com streaming, indicador “digitando…”, sugestões, anexo de
+- **Conversa** — chat com streaming, indicador “Pensando…” com tempo de espera,
+  aviso “Modelo lotado, trocando…”, sugestões, anexo de
   imagem/arquivo, histórico local, nova conversa e botão parar.
 - **Chave de IA** — escolher provedor (Gemini e Groq gratuitos em destaque; também
   OpenRouter, OpenAI, Claude, DeepSeek, Mistral, Ollama local e compatível OpenAI),
