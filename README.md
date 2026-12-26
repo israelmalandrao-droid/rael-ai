@@ -164,3 +164,11 @@ test/              testes automatizados
 render.yaml        deploy gratuito no Render
 Dockerfile         backend + Chromium para container/VM
 ```
+
+## v0.3.1
+
+- Cartão do navegador real espelhado dentro da conversa, com botões “Assumir controle”/“Devolver pra IA”/“Encerrar”, digitação e toque para clicar na página.
+- Aba Sites mostra a mesma sessão ativa do chat.
+- Sessão gratuita que fecha é recuperada automaticamente (cookies e URL restaurados em memória), sem erro técnico em inglês.
+- Login/captcha só pede controle manual quando detectado na página real, com a tela já visível.
+- 44/44 testes passando.

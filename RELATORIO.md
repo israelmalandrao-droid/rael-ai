@@ -287,3 +287,7 @@ npm run browser:install  # opcional: Playwright + Chromium
    Nunca cole a chave em chat.
 3. Para o APK: subir um projeto Android gerado para o GitHub e rodar o workflow
    **Compilar APK (debug)** na aba Actions; baixar o artefato `app-debug-apk`.
+
+## v0.3.1 — espelhamento e controle no chat
+
+Correção a partir de teste real no celular (pedido de entrar no Instagram): sessão gratuita fechava com erro técnico cru e não havia espelhamento nem botão de assumir controle visível. Agora o cartão do navegador ao vivo aparece na conversa e na aba Sites (mesma sessão), a sessão é recuperada automaticamente restaurando cookies/URL em memória, erros são em pt-BR simples e login só é pedido quando detectado na página real. 44/44 testes.
