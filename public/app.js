@@ -1,4 +1,4 @@
-/* RAEL.AI v0.2.2 — conversa em primeiro lugar, chave no aparelho (BYOK). */
+/* RAEL.AI v0.3.0 — conversa, sites de verdade (ler/pesquisar/login), chave no aparelho (BYOK). */
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
@@ -118,7 +118,7 @@ function refreshStatus() {
     line.textContent = `● ${byok.name} · ${byok.model}`;
     line.className = 'ok';
     $('#emptyKeyBtn').hidden = true;
-    $('#emptyHint').textContent = 'Pergunte qualquer coisa, peça um texto, uma ideia ou ajuda com um site.';
+    $('#emptyHint').textContent = 'Pergunte qualquer coisa, cole um link para eu ler, ou peça “pesquise na web…”.';
   } else {
     line.textContent = '○ falta colar sua chave de IA';
     line.className = 'err';
@@ -204,7 +204,24 @@ function scrollDown() {
   const box = $('#messages');
   box.scrollTop = box.scrollHeight;
 }
-function bubbleEl(role, text, image) {
+function sourcesEl(sources) {
+  const box = document.createElement('div');
+  box.className = 'sources';
+  const label = document.createElement('span');
+  label.textContent = '🔗 Fontes acessadas:';
+  box.append(label);
+  for (const src of sources) {
+    const a = document.createElement('a');
+    a.href = src.url;
+    a.target = '_blank';
+    a.rel = 'noopener';
+    a.textContent = src.title || src.url;
+    a.title = src.url;
+    box.append(a);
+  }
+  return box;
+}
+function bubbleEl(role, text, image, sources) {
   const wrap = document.createElement('div');
   wrap.className = 'msg ' + role;
   if (role === 'assistant' || role === 'error') {
@@ -224,6 +241,7 @@ function bubbleEl(role, text, image) {
   const span = document.createElement('span');
   span.textContent = text || '';
   bubble.append(span);
+  if (sources?.length) bubble.append(sourcesEl(sources));
   wrap.append(bubble);
   return { wrap, bubble, span };
 }
@@ -232,7 +250,7 @@ function renderMessages() {
   const box = $('#messages');
   box.innerHTML = '';
   for (const m of conv.messages) {
-    box.append(bubbleEl(m.role, m.content, m.imageThumb).wrap);
+    box.append(bubbleEl(m.role, m.content, m.imageThumb, m.sources).wrap);
   }
   $('#emptyState').hidden = conv.messages.length > 0;
   scrollDown();
@@ -343,12 +361,27 @@ async function sendChat(text, { retry = false } = {}) {
   $('#stopBtn').hidden = false;
   chatAbort = new AbortController();
   let modelNote = '';
+  let chatSources = [];
+  let sourcesBox = null;
+  const renderSources = () => {
+    if (!chatSources.length) return;
+    if (sourcesBox) sourcesBox.remove();
+    sourcesBox = sourcesEl(chatSources);
+    bubble.append(sourcesBox);
+    scrollDown();
+  };
 
   const attempt = async () => {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...adminHeaders() },
-      body: JSON.stringify({ messages: history, ...byokPayload() }),
+      body: JSON.stringify({
+        messages: history,
+        webSessionId: sessionStorage.getItem('rael.webSession') || undefined,
+        browserlessToken: store.get('browserlessToken', '') || undefined,
+        browserSessionId: sessionStorage.getItem('rael.browserSession') || undefined,
+        ...byokPayload(),
+      }),
       signal: chatAbort.signal,
     });
     if (!res.ok || !res.body) {
@@ -373,11 +406,46 @@ async function sendChat(text, { retry = false } = {}) {
           full += data.text;
           span.textContent = full;
           scrollDown();
+        } else if (event === 'browser_session') {
+          sessionStorage.setItem('rael.browserSession', data.sessionId);
+        } else if (event === 'confirm') {
+          const box = document.createElement('div');
+          box.className = 'confirm-box';
+          const label = document.createElement('p');
+          label.textContent = '⚠️ ' + data.text;
+          const row = document.createElement('div');
+          row.className = 'btn-row';
+          const yes = document.createElement('button');
+          yes.className = 'btn warn';
+          yes.textContent = 'Confirmar';
+          const no = document.createElement('button');
+          no.className = 'btn ghost';
+          no.textContent = 'Não fazer';
+          const answer = async (approved) => {
+            yes.disabled = no.disabled = true;
+            box.remove();
+            await fetch('/api/chat/confirm', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ confirmId: data.confirmId, approved }),
+            }).catch(() => {});
+          };
+          yes.onclick = () => answer(true);
+          no.onclick = () => answer(false);
+          row.append(yes, no);
+          box.append(label, row);
+          bubble.append(box);
+          scrollDown();
+        } else if (event === 'need_user') {
+          banner(data.text, { info: true, actionLabel: 'Assumir controle', onAction: () => showView('web') });
+        } else if (event === 'sources') {
+          chatSources = data.sources || chatSources;
+          renderSources();
         } else if (event === 'status' && !full) {
           waitText = data.text;
           renderWait();
         } else if (event === 'done') {
           full = data.text || full;
+          if (data.sources?.length) { chatSources = data.sources; renderSources(); }
           markCooldowns(data.failedModels);
           if (data.fellBackFrom) {
             modelNote = data.fallbackReason === 'unavailable'
@@ -420,7 +488,7 @@ async function sendChat(text, { retry = false } = {}) {
       meta.textContent = modelNote;
       bubble.append(meta);
     }
-    conv.messages.push({ role: 'assistant', content: full });
+    conv.messages.push({ role: 'assistant', content: full, ...(chatSources.length ? { sources: chatSources } : {}) });
     saveConvs();
   } catch (e) {
     if (e.name === 'AbortError') {
@@ -763,17 +831,281 @@ $('#saveTokenBtn').onclick = () => {
 };
 $('#wipeBtn').onclick = () => {
   if (!confirm('Apagar chave, conversas e projetos salvos neste aparelho?')) return;
-  ['byok', 'conversations', 'currentId', 'projects', 'adminToken', 'modelCooldown'].forEach(k => store.del(k));
+  ['byok', 'conversations', 'currentId', 'projects', 'adminToken', 'modelCooldown', 'browserlessToken'].forEach(k => store.del(k));
+  const webSid = sessionStorage.getItem('rael.webSession');
+  if (webSid) { fetch('/api/web/session/end', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId: webSid }) }).catch(() => {}); sessionStorage.removeItem('rael.webSession'); } sessionStorage.removeItem('rael.browserSession'); if ($('#browserlessToken')) $('#browserlessToken').value = ''; refreshBrowserlessUi();
   byok = null; conversations = []; currentId = null; projects = [];
   $('#keyInput').value = '';
   refreshStatus(); renderMessages(); renderProjectLists(); renderHistory();
   toast('Tudo apagado deste aparelho.');
 };
 
-/* ---------- Navegador da IA (avançado) ---------- */
-let browserId = null;
+
+/* ---------- Acessar sites (ler, login simples, sessão temporária) ---------- */
+let webHistory = [];
+let webHistoryIndex = -1;
+let webCurrentUrl = '';
+
+function webStatus(text, kind = '') {
+  const el = $('#webStatus');
+  el.hidden = !text;
+  el.className = 'result' + (kind ? ' ' + kind : '');
+  el.textContent = text;
+}
+function refreshWebNav() {
+  $('#webBack').disabled = webHistoryIndex <= 0;
+  $('#webForward').disabled = webHistoryIndex >= webHistory.length - 1;
+  $('#webReload').disabled = !webCurrentUrl;
+}
+function refreshSessionBar(host) {
+  const bar = $('#webSessionBar');
+  const has = Boolean(sessionStorage.getItem('rael.webSession'));
+  bar.hidden = !has;
+  if (has) {
+    $('#webSessionText').textContent = host
+      ? `🔐 Sessão ativa em ${host} (só cookies, na memória por ~30 min).`
+      : '🔐 Sessão de site ativa (só cookies, na memória por ~30 min).';
+  }
+}
+
+function renderWebPage(page) {
+  webCurrentUrl = page.finalUrl || page.url || '';
+  $('#webUrl').value = webCurrentUrl;
+  refreshWebNav();
+  refreshSessionBar(page.loggedHost);
+  const box = $('#webPage');
+  box.innerHTML = '';
+
+  const card = document.createElement('div');
+  card.className = 'card web-page';
+  const title = document.createElement('h3');
+  title.textContent = page.title || webCurrentUrl;
+  const urlLine = document.createElement('p');
+  urlLine.className = 'muted small web-url';
+  const ext = document.createElement('a');
+  ext.href = webCurrentUrl;
+  ext.target = '_blank';
+  ext.rel = 'noopener';
+  ext.textContent = webCurrentUrl;
+  urlLine.append(ext);
+  card.append(title, urlLine);
+
+  if (page.note) {
+    const note = document.createElement('p');
+    note.className = 'result ' + (page.loginOk ? 'ok' : '');
+    note.textContent = (page.needsLogin || page.captcha ? '⚠️ ' : '') + page.note;
+    card.append(note);
+  }
+
+  // Formulário de login detectado: o próprio Israel preenche.
+  const loginForm = (page.forms || []).find(f => f.isLogin);
+  if (loginForm) {
+    const form = document.createElement('form');
+    form.className = 'login-form';
+    const head = document.createElement('h4');
+    head.textContent = '🔐 Login neste site';
+    const warn = document.createElement('p');
+    warn.className = 'muted small';
+    warn.textContent = 'Preencha aqui: sua senha vai direto para o site e nunca fica guardada. Só os cookies da sessão ficam na memória por ~30 minutos.';
+    form.append(head, warn);
+    const inputs = {};
+    for (const field of loginForm.fields) {
+      if (field.type === 'hidden') { inputs[field.name] = { value: field.value }; continue; }
+      const label = document.createElement('label');
+      label.className = 'field';
+      label.textContent = field.type === 'password' ? 'Senha' : (field.label || field.name);
+      const input = document.createElement('input');
+      input.type = field.type === 'password' ? 'password'
+        : field.type === 'email' ? 'email'
+        : field.type === 'checkbox' ? 'checkbox' : 'text';
+      input.name = field.name;
+      input.placeholder = field.placeholder || '';
+      input.autocomplete = field.type === 'password' ? 'current-password' : 'username';
+      if (field.type === 'checkbox') input.checked = Boolean(field.checked);
+      if (field.required && field.type !== 'checkbox') input.required = true;
+      label.append(input);
+      form.append(label);
+      inputs[field.name] = input;
+    }
+    const submit = document.createElement('button');
+    submit.className = 'btn primary big block';
+    submit.textContent = loginForm.submitLabel || 'Entrar';
+    form.append(submit);
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fields = {};
+      for (const field of loginForm.fields) {
+        const el = inputs[field.name];
+        fields[field.name] = field.type === 'checkbox' ? (el.checked ? 'on' : '') : el.value;
+      }
+      submit.disabled = true;
+      submit.textContent = 'Entrando…';
+      webStatus('⏳ Enviando o login direto para o site…');
+      try {
+        const result = await api('/api/web/login', {
+          method: 'POST',
+          body: JSON.stringify({
+            sessionId: sessionStorage.getItem('rael.webSession') || undefined,
+            action: loginForm.action,
+            method: loginForm.method,
+            pageUrl: webCurrentUrl,
+            fields,
+          }),
+        });
+        if (result.sessionId) sessionStorage.setItem('rael.webSession', result.sessionId);
+        // Apaga a senha da tela imediatamente.
+        form.querySelectorAll('input[type="password"]').forEach(i => { i.value = ''; });
+        pushWebHistory(result.finalUrl);
+        renderWebPage(result);
+        webStatus(result.loginOk ? '✅ Você entrou! As próximas páginas deste site já abrem logadas.' : '⚠️ O site voltou para a tela de login. Veja o aviso abaixo.', result.loginOk ? 'ok' : 'err');
+      } catch (err) {
+        webStatus('❌ ' + err.message, 'err');
+      } finally {
+        submit.disabled = false;
+        submit.textContent = loginForm.submitLabel || 'Entrar';
+      }
+    });
+    card.append(form);
+  }
+
+  if (page.text?.trim()) {
+    const textBox = document.createElement('div');
+    textBox.className = 'web-text';
+    for (const paragraph of page.text.split('\n')) {
+      if (!paragraph.trim()) continue;
+      const pEl = document.createElement('p');
+      pEl.textContent = paragraph;
+      textBox.append(pEl);
+    }
+    card.append(textBox);
+  }
+
+  const askBtn = document.createElement('button');
+  askBtn.className = 'btn primary block';
+  askBtn.textContent = '⚡ Perguntar à RAEL.AI sobre esta página';
+  askBtn.onclick = () => {
+    showView('chat');
+    input.value = 'Leia e resuma este site para mim: ' + webCurrentUrl;
+    autoGrow();
+    $('#composer').requestSubmit();
+  };
+  card.append(askBtn);
+  box.append(card);
+
+  if (page.links?.length) {
+    const linksCard = document.createElement('div');
+    linksCard.className = 'card';
+    const h = document.createElement('h3');
+    h.textContent = 'Links desta página';
+    linksCard.append(h);
+    const list = document.createElement('div');
+    list.className = 'web-links';
+    for (const link of page.links.slice(0, 40)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'web-link';
+      btn.textContent = link.text;
+      btn.title = link.url;
+      btn.onclick = () => openWebUrl(link.url);
+      list.append(btn);
+    }
+    linksCard.append(list);
+    box.append(linksCard);
+  }
+  box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function pushWebHistory(url) {
+  if (!url || webHistory[webHistoryIndex] === url) { refreshWebNav(); return; }
+  webHistory = webHistory.slice(0, webHistoryIndex + 1);
+  webHistory.push(url);
+  webHistoryIndex = webHistory.length - 1;
+  refreshWebNav();
+}
+
+async function openWebUrl(url, { push = true } = {}) {
+  const target = String(url || '').trim();
+  if (!target) { toast('Cole o endereço do site primeiro 🙂'); return; }
+  const btn = $('#webOpenBtn');
+  btn.disabled = true;
+  webStatus('⏳ Abrindo o site… (se o servidor estava dormindo, pode levar até 1 minuto)');
+  try {
+    const page = await api('/api/web/fetch', {
+      method: 'POST',
+      body: JSON.stringify({
+        url: target,
+        sessionId: sessionStorage.getItem('rael.webSession') || undefined,
+      }),
+    });
+    if (page.sessionId) sessionStorage.setItem('rael.webSession', page.sessionId);
+    if (push) pushWebHistory(page.finalUrl);
+    renderWebPage(page);
+    webStatus(page.needsLogin
+      ? '🔐 Este site pede login — preencha o formulário abaixo para eu ler já logado.'
+      : '✅ Site aberto e lido.', page.needsLogin ? '' : 'ok');
+  } catch (e) {
+    webStatus('❌ ' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    refreshWebNav();
+  }
+}
+
+$('#webForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  openWebUrl($('#webUrl').value);
+});
+$('#webBack').onclick = () => {
+  if (webHistoryIndex > 0) { webHistoryIndex--; openWebUrl(webHistory[webHistoryIndex], { push: false }); }
+};
+$('#webForward').onclick = () => {
+  if (webHistoryIndex < webHistory.length - 1) { webHistoryIndex++; openWebUrl(webHistory[webHistoryIndex], { push: false }); }
+};
+$('#webReload').onclick = () => { if (webCurrentUrl) openWebUrl(webCurrentUrl, { push: false }); };
+$('#webEndSession').onclick = async () => {
+  const sid = sessionStorage.getItem('rael.webSession');
+  try {
+    await api('/api/web/session/end', { method: 'POST', body: JSON.stringify({ sessionId: sid }) });
+  } catch { /* sessão já expirada */ }
+  sessionStorage.removeItem('rael.webSession');
+  refreshSessionBar();
+  webStatus('✅ Sessão do site encerrada e cookies apagados da memória.', 'ok');
+  toast('Sessão do site encerrada.');
+};
+refreshSessionBar();
+refreshWebNav();
+
+/* ---------- Navegador real (Browserless) + controle manual ---------- */
+let browserId = sessionStorage.getItem('rael.browserSession') || null;
 let browserTimer = null;
 let manualMode = false;
+
+function refreshBrowserlessUi() {
+  const has = Boolean(store.get('browserlessToken', ''));
+  $('#browserlessMissing').hidden = has;
+  const st = $('#browserlessStatus');
+  st.hidden = !has;
+  if (has) {
+    st.className = 'result ok';
+    st.textContent = '✅ Token salvo neste aparelho. O navegador real já pode ser ligado na aba Sites ou pedindo no chat.';
+  }
+}
+$('#browserlessToken').value = store.get('browserlessToken', '');
+$('#browserlessShow').onclick = () => {
+  const field = $('#browserlessToken');
+  const showing = field.type === 'text';
+  field.type = showing ? 'password' : 'text';
+  $('#browserlessShow').textContent = showing ? 'Mostrar' : 'Esconder';
+};
+$('#saveBrowserlessBtn').onclick = () => {
+  const token = $('#browserlessToken').value.trim();
+  if (!token) { toast('Cole o token do Browserless primeiro 🙂'); return; }
+  store.set('browserlessToken', token);
+  refreshBrowserlessUi();
+  toast('✅ Token salvo! Ligue o navegador na aba Sites.');
+};
+refreshBrowserlessUi();
+
 function bStatus(text, isErr = false) {
   const el = $('#bStatus');
   el.textContent = text;
@@ -782,88 +1114,134 @@ function bStatus(text, isErr = false) {
 async function browserCall(path, body) {
   return api(`/api/browser/${browserId}/${path}`, body ? { method: 'POST', body: JSON.stringify(body) } : {});
 }
+function renderBrowserStatus(st) {
+  if (!st) return;
+  if (st.url && st.url !== 'about:blank') $('#bUrl').value = st.url;
+  manualMode = st.mode === 'manual';
+  $('#bTake').hidden = manualMode;
+  $('#bGive').hidden = !manualMode;
+  const tabs = $('#bTabs');
+  tabs.innerHTML = '';
+  (st.tabs || []).forEach((tab) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'web-link';
+    btn.textContent = (tab.active ? '● ' : '') + (tab.url || 'nova aba');
+    btn.onclick = async () => {
+      try { renderBrowserStatus(await browserCall('act', { manual: manualMode, action: { type: 'tab-switch', index: tab.index } })); refreshScreen(); }
+      catch (e) { bStatus('❌ ' + e.message, true); }
+    };
+    tabs.append(btn);
+  });
+}
 async function refreshScreen() {
   if (!browserId) return;
   try {
-    const res = await fetch(`/api/browser/${browserId}/screenshot`, { headers: adminHeaders() });
+    const res = await fetch(`/api/browser/${browserId}/screenshot`);
     if (!res.ok) return;
     const blob = await res.blob();
     const img = $('#bScreen');
+    const old = img.src;
     img.src = URL.createObjectURL(blob);
+    if (old.startsWith('blob:')) URL.revokeObjectURL(old);
     img.hidden = false;
   } catch { /* sessão pode ter caído */ }
 }
+function startScreenPolling() {
+  clearInterval(browserTimer);
+  browserTimer = setInterval(() => {
+    if ($('#view-web').classList.contains('active')) refreshScreen();
+  }, 1500);
+}
 $('#bStart').onclick = async () => {
-  bStatus('⏳ Iniciando o navegador no servidor…');
+  const token = store.get('browserlessToken', '');
+  if (!token) {
+    bStatus('⚠️ Falta o token gratuito do Browserless. Cole em Ajustes → Navegador real (conta gratuita sem cartão em browserless.io/sign-up).', true);
+    showView('settings');
+    return;
+  }
+  bStatus('⏳ Ligando o Chrome real no Browserless…');
   try {
-    const s = await api('/api/browser/start', { method: 'POST', body: '{}' });
-    browserId = s.id;
-    bStatus('✅ Navegador ligado. Abra um endereço ou peça algo à IA.');
-    clearInterval(browserTimer);
-    browserTimer = setInterval(refreshScreen, 1500);
+    const st = await api('/api/browser/start', { method: 'POST', body: JSON.stringify({ browserlessToken: token }) });
+    browserId = st.id;
+    sessionStorage.setItem('rael.browserSession', browserId);
+    renderBrowserStatus(st);
+    bStatus('✅ Navegador real ligado! Abra um endereço, peça algo à IA ou assuma o controle para fazer login.');
+    startScreenPolling();
     refreshScreen();
   } catch (e) {
-    bStatus('❌ ' + e.message + ' No plano gratuito o navegador pode não ligar por falta de memória.', true);
+    bStatus('❌ ' + e.message, true);
   }
 };
 $('#bStop').onclick = async () => {
   if (!browserId) return;
   try { await browserCall('stop', {}); } catch { /* já caiu */ }
   browserId = null;
+  sessionStorage.removeItem('rael.browserSession');
   clearInterval(browserTimer);
   $('#bScreen').hidden = true;
-  bStatus('Sessão encerrada.');
+  bStatus('Navegador encerrado. Isso economiza sua cota gratuita.');
 };
-$('#bPause').onclick = async () => {
-  if (!browserId) return toast('Inicie o navegador primeiro.');
-  try { await browserCall('pause', { paused: true }); bStatus('⏸ IA pausada.'); } catch (e) { bStatus('❌ ' + e.message, true); }
-};
+async function ensureManual() {
+  if (!browserId) { toast('Ligue o navegador primeiro.'); return false; }
+  if (!manualMode) {
+    renderBrowserStatus(await browserCall('mode', { mode: 'manual' }));
+    bStatus('🖐 Você está no controle. Toque na tela para clicar; digite sua senha você mesmo, direto no site.');
+  }
+  return true;
+}
 $('#bTake').onclick = async () => {
-  if (!browserId) return toast('Inicie o navegador primeiro.');
-  try {
-    await browserCall('mode', { mode: 'manual' });
-    manualMode = true;
-    $('#bTake').hidden = true;
-    $('#bGive').hidden = false;
-    bStatus('🖐 Você está no controle. Toque na tela para clicar; use o campo abaixo para digitar.');
-  } catch (e) { bStatus('❌ ' + e.message, true); }
+  try { await ensureManual(); } catch (e) { bStatus('❌ ' + e.message, true); }
 };
 $('#bGive').onclick = async () => {
   if (!browserId) return;
   try {
-    await browserCall('mode', { mode: 'ai' });
-    manualMode = false;
-    $('#bTake').hidden = false;
-    $('#bGive').hidden = true;
-    bStatus('🤖 Controle devolvido à IA.');
+    renderBrowserStatus(await browserCall('mode', { mode: 'ai' }));
+    bStatus('🤖 Controle devolvido à IA. Peça algo no chat ou aqui embaixo.');
   } catch (e) { bStatus('❌ ' + e.message, true); }
 };
 $('#bGotoForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (!browserId) return toast('Inicie o navegador primeiro.');
+  if (!browserId) return toast('Ligue o navegador primeiro.');
   const url = $('#bUrl').value.trim();
   if (!url) return;
   bStatus('⏳ Abrindo ' + url + '…');
   try {
     const st = await browserCall('goto', { url: /^https?:\/\//.test(url) ? url : 'https://' + url, manual: manualMode });
+    renderBrowserStatus(st);
     bStatus('✅ ' + (st.title || st.url || 'Página aberta.'));
     refreshScreen();
   } catch (err) { bStatus('❌ ' + err.message, true); }
 });
+async function browserNavAction(type) {
+  if (!browserId) return toast('Ligue o navegador primeiro.');
+  try {
+    renderBrowserStatus(await browserCall('act', { manual: manualMode, action: { type } }));
+    setTimeout(refreshScreen, 500);
+  } catch (e) { bStatus('❌ ' + e.message, true); }
+}
+$('#bBack').onclick = () => browserNavAction('back');
+$('#bForward').onclick = () => browserNavAction('forward');
+$('#bReload').onclick = () => browserNavAction('reload');
 $('#bInstructForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (!browserId) return toast('Inicie o navegador primeiro.');
+  if (!browserId) return toast('Ligue o navegador primeiro.');
   const instruction = $('#bInstruction').value.trim();
   if (!instruction) return;
-  bStatus('⏳ A IA está navegando e lendo a página…');
+  if (!byok?.apiKey) { bStatus('❌ Cole sua chave de IA primeiro (tela Chave IA).', true); return; }
+  if (manualMode) renderBrowserStatus(await browserCall('mode', { mode: 'ai' }));
+  bStatus('⏳ A IA está trabalhando no site… acompanhe pela tela ao vivo.');
   try {
     const r = await browserCall('instruct', { instruction, ...byokPayload() });
-    bStatus(r.summary);
+    renderBrowserStatus(r.status);
+    bStatus((r.needUser ? '🖐 ' : '✅ ') + r.summary, Boolean(r.needUser));
+    if (r.needUser) await ensureManual();
     refreshScreen();
   } catch (err) {
-    if (/sensível/.test(err.message) && confirm(err.message + '\n\nConfirmar mesmo assim?')) {
+    if (/sensível|confirm/i.test(err.message) && confirm(err.message + '\n\nConfirmar mesmo assim?')) {
       try {
         const r = await browserCall('instruct', { instruction, confirmed: true, ...byokPayload() });
+        renderBrowserStatus(r.status);
         bStatus(r.summary);
         refreshScreen();
         return;
@@ -873,32 +1251,48 @@ $('#bInstructForm').addEventListener('submit', async (e) => {
   }
 });
 $('#bScreen').addEventListener('click', async (e) => {
-  if (!browserId || !manualMode) return;
-  const rect = e.target.getBoundingClientRect();
-  const x = Math.round((e.clientX - rect.left) / rect.width * 1280);
-  const y = Math.round((e.clientY - rect.top) / rect.height * 800);
+  if (!browserId) return;
   try {
-    await browserCall('act', { manual: true, action: { type: 'click', x, y } });
+    if (!await ensureManual()) return;
+    const rect = e.target.getBoundingClientRect();
+    const x = Math.round((e.clientX - rect.left) / rect.width * 1280);
+    const y = Math.round((e.clientY - rect.top) / rect.height * 800);
+    renderBrowserStatus(await browserCall('act', { manual: true, action: { type: 'click', x, y } }));
     setTimeout(refreshScreen, 600);
   } catch (err) { bStatus('❌ ' + err.message, true); }
 });
 $('#bTypeBtn').onclick = async () => {
-  if (!browserId) return toast('Inicie o navegador primeiro.');
   const text = $('#bType').value;
   if (!text) return;
   try {
-    await browserCall('act', { manual: true, action: { type: 'type', text } });
+    if (!await ensureManual()) return;
+    renderBrowserStatus(await browserCall('act', { manual: true, action: { type: 'type', text } }));
     $('#bType').value = '';
-    setTimeout(refreshScreen, 600);
+    setTimeout(refreshScreen, 500);
   } catch (e) { bStatus('❌ ' + e.message, true); }
 };
 $('#bEnter').onclick = async () => {
-  if (!browserId) return;
   try {
-    await browserCall('act', { manual: true, action: { type: 'key', key: 'Enter' } });
+    if (!await ensureManual()) return;
+    renderBrowserStatus(await browserCall('act', { manual: true, action: { type: 'key', key: 'Enter' } }));
     setTimeout(refreshScreen, 800);
   } catch (e) { bStatus('❌ ' + e.message, true); }
 };
+$('#bScrollDown').onclick = async () => {
+  try {
+    if (!await ensureManual()) return;
+    await browserCall('act', { manual: true, action: { type: 'scroll', dy: 650 } });
+    setTimeout(refreshScreen, 400);
+  } catch (e) { bStatus('❌ ' + e.message, true); }
+};
+$('#bScrollUp').onclick = async () => {
+  try {
+    if (!await ensureManual()) return;
+    await browserCall('act', { manual: true, action: { type: 'scroll', dy: -650 } });
+    setTimeout(refreshScreen, 400);
+  } catch (e) { bStatus('❌ ' + e.message, true); }
+};
+if (browserId) { startScreenPolling(); }
 
 /* ---------- Início ---------- */
 async function init() {
