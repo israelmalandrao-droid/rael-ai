@@ -138,11 +138,11 @@ async function chatPublic(payload) {
 
 /* ---------- Testes ---------- */
 
-test('health responde v0.3.2 com BYOK e acesso a sites', async () => {
+test('health responde v0.3.3 com BYOK e acesso a sites', async () => {
   const { status, body } = await apiPublic('/api/health');
   assert.equal(status, 200);
   assert.equal(body.ok, true);
-  assert.equal(body.version, '0.3.2');
+  assert.equal(body.version, '0.3.3');
   assert.equal(body.byok, true);
   assert.equal(body.web, true);
 });
@@ -553,6 +553,18 @@ function fakeSite() {
         <a class="result__snippet">Detalhes do produto.</a></div>
       </body></html>`);
     }
+    if (url.pathname === '/busca-recusa') {
+      return html(403, '<html><body><h1>Forbidden</h1></body></html>');
+    }
+    if (url.pathname === '/busca-captcha') {
+      return html(200, '<html><body><p>Please verify you are human — captcha</p></body></html>');
+    }
+    if (url.pathname === '/busca-mojeek') {
+      const origin = `http://127.0.0.1:${siteSrv.address().port}`;
+      return html(200, `<html><body><ul class="results-standard"><li>
+        <a class="title" href="${origin}/pagina">Página de Teste da RAEL</a>
+        <p class="s">O preço do fone bluetooth é R$ 199.</p></li></ul></body></html>`);
+    }
     if (url.pathname === '/redir-interno') {
       res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' });
       return res.end();
@@ -642,6 +654,146 @@ test('pesquisa na web parseia resultados, abre páginas e cita fontes', async ()
   const sent = JSON.stringify(lastGeminiBody);
   assert.match(sent, /RESULTADOS DA PESQUISA NA WEB/);
   assert.match(sent, /R\$ 199/);
+});
+
+
+test('parsers de busca: Mojeek, Brave, Ecosia, Yahoo, Startpage e Bing', () => {
+  const mojeek = web.parseSearchResults(
+    '<ul class="results-standard"><li><a class="title" href="https://exemplo.com/a">Resultado A</a><p class="s">Trecho A</p></li></ul>',
+    'mojeek',
+  );
+  assert.deepEqual(mojeek, [{ title: 'Resultado A', url: 'https://exemplo.com/a', snippet: 'Trecho A' }]);
+
+  const brave = web.parseSearchResults(
+    '<div class="snippet" data-type="web"><a href="https://exemplo.com/b"><div class="title">Resultado B</div></a><div class="snippet-description">Trecho B</div></div>',
+    'brave',
+  );
+  assert.deepEqual(brave, [{ title: 'Resultado B', url: 'https://exemplo.com/b', snippet: 'Trecho B' }]);
+
+  const ecosia = web.parseSearchResults(
+    '<article class="result"><a class="result__link" href="https://exemplo.com/c"><h2 class="result__title">Resultado C</h2></a><p class="result__description">Trecho C</p></article>',
+    'ecosia',
+  );
+  assert.deepEqual(ecosia, [{ title: 'Resultado C', url: 'https://exemplo.com/c', snippet: 'Trecho C' }]);
+
+  const yahoo = web.parseSearchResults(
+    `<div class="dd algo"><h3 class="title"><a href="https://r.search.yahoo.com/_ylt=x/RU=${encodeURIComponent('https://exemplo.com/d')}/RK=2">Resultado D</a></h3><p>Trecho D</p></div>`,
+    'yahoo',
+  );
+  assert.deepEqual(yahoo, [{ title: 'Resultado D', url: 'https://exemplo.com/d', snippet: 'Trecho D' }]);
+
+  const startpage = web.parseSearchResults(
+    '<section class="w-gl__result"><a class="w-gl__result-title result-link" href="https://exemplo.com/e"><h2>Resultado E</h2></a><p class="w-gl__description">Trecho E</p></section>',
+    'startpage',
+  );
+  assert.deepEqual(startpage, [{ title: 'Resultado E', url: 'https://exemplo.com/e', snippet: 'Trecho E' }]);
+
+  const bing = web.parseSearchResults(
+    '<li class="b_algo"><h2><a href="https://exemplo.com/f">Resultado F</a></h2><p>Trecho F</p></li>',
+    'bing',
+  );
+  assert.deepEqual(bing, [{ title: 'Resultado F', url: 'https://exemplo.com/f', snippet: 'Trecho F' }]);
+
+  // Link interno do buscador nunca vira resultado.
+  assert.deepEqual(web.parseSearchResults('<a class="title" href="https://www.mojeek.com/about">Sobre</a>', 'mojeek'), []);
+  assert.ok(web.SEARCH_ROUTES.length >= 4, 'cadeia de busca precisa de pelo menos 4 rotas');
+});
+
+test('cadeia de busca: rota que recusa (403/captcha) cai para a próxima', async () => {
+  const routes = [
+    { name: 'Recusa403', parse: 'mojeek', url: () => `${siteBase}/busca-recusa` },
+    { name: 'RecusaCaptcha', parse: 'brave', url: () => `${siteBase}/busca-captcha` },
+    { name: 'MojeekFake', parse: 'mojeek', url: () => `${siteBase}/busca-mojeek` },
+  ];
+  const found = await web.searchWeb('fone bluetooth', { allowLocal: true, routes });
+  assert.equal(found.engine, 'MojeekFake');
+  assert.deepEqual(found.tried, ['Recusa403', 'RecusaCaptcha']);
+  assert.match(found.results[0].snippet, /R\$ 199/);
+
+  await assert.rejects(
+    () => web.searchWeb('fone bluetooth', { allowLocal: true, routes: routes.slice(0, 2) }),
+    /tentei Recusa403, RecusaCaptcha.*aba “Sites”/s,
+  );
+});
+
+test('atalho de site conhecido: “Pesquise Facebook no Google” abre facebook.com', async () => {
+  assert.deepEqual(web.detectKnownSite('Pesquise Facebook no Google'), { name: 'Facebook', url: 'https://www.facebook.com/' });
+  assert.deepEqual(web.detectKnownSite('abra o YouTube'), { name: 'YouTube', url: 'https://www.youtube.com/' });
+  assert.deepEqual(web.detectKnownSite('entre no meu Gmail'), { name: 'Gmail', url: 'https://mail.google.com/' });
+  assert.equal(web.detectKnownSite('pesquise preço de fone no mercado livre'), null);
+  assert.equal(web.detectSearchQuery('Pesquise Facebook no Google'), 'Facebook');
+
+  const fake = fakePlaywright();
+  nav.setPlaywrightForTests(fake);
+  try {
+    clearModelCooldowns();
+    const { text } = await chatPublic({
+      messages: [{ role: 'user', content: 'Pesquise Facebook no Google' }],
+      byok: byokGemini('gemini-3.5-flash-lite'),
+      browserlessToken: 'token-fake-browserless',
+    });
+    assert.match(text, /event: browser_session/);
+    assert.match(text, /Abri o Facebook/);
+    assert.ok(fake.calls.gotos.includes('https://www.facebook.com/'), 'não abriu o facebook.com direto');
+    assert.doesNotMatch(text, /busca falhou|Não consegui pesquisar/);
+  } finally { nav.setPlaywrightForTests(null); }
+});
+
+test('busca que falha nas rotas tenta pelo navegador real e cita fontes', async () => {
+  const fake = fakePlaywright();
+  fake.state.observation = {
+    title: 'fone bluetooth - Pesquisa',
+    text: 'Resultados da pesquisa: Página de Teste da RAEL, fone bluetooth por R$ 199.',
+    elements: [
+      { index: 0, tag: 'a', type: 'a', text: 'Página de Teste da RAEL', href: 'https://exemplo.com/pagina', password: false },
+      { index: 1, tag: 'a', type: 'a', text: 'Bing', href: 'https://www.bing.com/', password: false },
+    ],
+    hasPasswordField: false, loginDetected: false, captcha: false, verification: false,
+  };
+  nav.setPlaywrightForTests(fake);
+  const previousEndpoint = process.env.RAEL_SEARCH_ENDPOINT;
+  process.env.RAEL_SEARCH_ENDPOINT = `${siteBase}/busca-recusa?q={q}`;
+  try {
+    clearModelCooldowns();
+    const { text } = await chatPublic({
+      messages: [{ role: 'user', content: 'Pesquise na web preço de fone bluetooth' }],
+      byok: byokGemini('gemini-3.5-flash-lite'),
+      browserlessToken: 'token-fake-browserless',
+    });
+    assert.match(text, /navegador real/);
+    assert.match(text, /event: browser_session/);
+    assert.match(text, /event: sources/);
+    assert.match(text, /exemplo\.com\/pagina/);
+    assert.ok(fake.calls.gotos.some(u => u.startsWith('https://www.bing.com/search?q=')), 'não buscou pelo navegador real');
+    const sent = JSON.stringify(lastGeminiBody);
+    assert.match(sent, /RESULTADOS DA PESQUISA NA WEB \(Bing pelo navegador real\)/);
+  } finally {
+    process.env.RAEL_SEARCH_ENDPOINT = previousEndpoint;
+    nav.setPlaywrightForTests(null);
+  }
+});
+
+test('markdown do chat: negrito, listas e links sem ** cru e sem XSS', () => {
+  const code = fs.readFileSync(new URL('../public/markdown.js', import.meta.url), 'utf8');
+  const sandbox = {};
+  new Function('window', code)(sandbox);
+  const { renderMarkdown } = sandbox.RaelMarkdown;
+  const html = renderMarkdown([
+    '# Ideias de renda',
+    '4. **Assistente Virtual:**',
+    '   * **O que é:** suporte remoto',
+    '- Veja [o site](https://exemplo.com) ou https://exemplo.com/a_b',
+    '<script>alert(1)</script> e [clique](javascript:alert(1))',
+  ].join('\n'));
+  assert.match(html, /<h3>Ideias de renda<\/h3>/);
+  assert.match(html, /<strong>Assistente Virtual:<\/strong>/);
+  assert.match(html, /<strong>O que é:<\/strong> suporte remoto/);
+  assert.match(html, /<a href="https:\/\/exemplo\.com" target="_blank" rel="noopener noreferrer">o site<\/a>/);
+  assert.match(html, /<a href="https:\/\/exemplo\.com\/a_b" target="_blank"/);
+  assert.doesNotMatch(html, /\*\*/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /&lt;script&gt;/);
+  assert.doesNotMatch(html, /href="javascript:/);
 });
 
 test('login por formulário: cookie em memória, área protegida, senha não persiste', async () => {
@@ -1064,7 +1216,7 @@ test('interface tem cartão espelhado no chat e mesma sessão na aba Sites', asy
   const js = await (await fetch(base + '/app.js')).text();
   const css = await (await fetch(base + '/styles.css')).text();
   assert.match(html, /id="sitesBrowserCard"/);
-  assert.match(html, /RAEL\.AI 0\.3\.2/);
+  assert.match(html, /RAEL\.AI 0\.3\.3/);
   assert.match(html, /browser-touch\.js/);
   assert.match(js, /createBrowserCard\('chat'\)/);
   assert.match(js, /createBrowserCard\('sites'\)/);
