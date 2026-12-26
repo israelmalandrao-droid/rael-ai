@@ -11,11 +11,11 @@ import { zipDirectory } from './zip.mjs';
 import { detectBrowserTask, runBrowserAgent } from './agent.mjs';
 import {
   WebError, readPage, fetchPage, extractPage, searchWeb,
-  extractUrls, detectSearchQuery,
+  extractUrls, detectSearchQuery, detectKnownSite,
   createWebSession, getWebSession, endWebSession,
 } from './web.mjs';
 
-export const VERSION = '0.3.2';
+export const VERSION = '0.3.3';
 
 /** Exceção anti-SSRF só para testes locais (loopback) — nunca em produção. */
 const allowLocalWeb = () =>
@@ -146,8 +146,8 @@ const SENSITIVE = /comprar|pagar|pagamento|checkout|excluir|deletar|transferir|p
  * pesquisa, busca na web e abre as páginas mais relevantes. Devolve o bloco
  * de contexto (dados não confiáveis) para anexar à mensagem e as fontes.
  */
-async function buildWebContext(userText, { emit, webSessionId }) {
-  const urls = extractUrls(userText);
+async function buildWebContext(userText, { emit, webSessionId, forcedUrl = '' }) {
+  const urls = forcedUrl ? [forcedUrl] : extractUrls(userText);
   const session = getWebSession(webSessionId);
   if (urls.length) {
     const sources = [];
@@ -199,11 +199,125 @@ async function buildWebContext(userText, { emit, webSessionId }) {
       emit('sources', { sources: [], note: e.message });
       return {
         sources: [],
-        context: `AVISO SOBRE A PESQUISA: tentei pesquisar na web por “${query}” e falhou. Motivo: ${e.message} Diga isso ao Israel com honestidade, NÃO invente resultados, preços ou notícias, e ofereça tentar de novo ou responder com o que você já sabe (avisando que pode estar desatualizado).`,
+        searchFailed: true,
+        query,
+        context: `AVISO SOBRE A PESQUISA: tentei pesquisar na web por “${query}” e falhou. Motivo: ${e.message} Diga isso ao Israel com honestidade, NÃO invente resultados, preços ou notícias, e ofereça tentar de novo, abrir um site direto pela aba “Sites” ou responder com o que você já sabe (avisando que pode estar desatualizado).`,
       };
     }
   }
   return null;
+}
+
+/** Garante a sessão do navegador real e mostra o cartão ao vivo no chat. */
+async function ensureBrowserSession(body, emit) {
+  let sessionId = body.browserSessionId;
+  let status = null;
+  if (!sessionId || !nav.sessionInfo(sessionId)) {
+    emit('status', { text: 'Ligando o navegador real (Chrome no Browserless)…' });
+    const started = await nav.startSession({ browserlessToken: body.browserlessToken });
+    sessionId = started.id;
+    status = started;
+  } else {
+    // Sessão gratuita pode ter fechado entre uma mensagem e outra:
+    // recupera antes de agir, sem mostrar erro técnico.
+    status = await nav.ensureAlive(sessionId, { browserlessToken: body.browserlessToken });
+  }
+  emit('browser_session', { sessionId, status });
+  return { sessionId, status };
+}
+
+const hasRemoteBrowser = (body) =>
+  Boolean(body.browserlessToken) || Boolean(body.browserSessionId && nav.sessionInfo(body.browserSessionId));
+
+/** Resumo de pausa quando a página real pede login/captcha/código/consentimento. */
+function blockerSummary(blocker, siteName = '') {
+  const where = siteName ? ` do ${siteName}` : '';
+  if (blocker === 'captcha') {
+    return `Abri a página${where}, mas caiu numa verificação anti-robô (captcha), que eu não consigo nem devo contornar. O navegador está espelhado aqui na conversa e você já está no controle: toque na tela, resolva a verificação e depois toque em “Devolver pra IA” ou me peça o próximo passo.`;
+  }
+  if (blocker === 'verification') {
+    return `Abri a página${where} e ela está pedindo um código de verificação. Você já está no controle no cartão do navegador aqui na conversa: digite o código direto no site. Nunca mande o código no chat.`;
+  }
+  if (blocker === 'consent') {
+    return `Abri a página${where}, mas ela parou numa tela de consentimento/cookies. Você já está no controle no cartão do navegador aqui na conversa: toque em aceitar/recusar como preferir e depois me peça de novo.`;
+  }
+  return `Abri a tela de login${where}. Por segurança, quem digita a senha é você: o navegador está espelhado aqui na conversa e você já está no controle. Toque no campo, faça login na página real e depois toque em “Devolver pra IA” ou me diga o que fazer lá dentro. Nunca mande sua senha no chat.`;
+}
+
+function detectPageBlocker(observation) {
+  const blocker = nav.detectBlockers(observation);
+  if (blocker) return blocker;
+  const text = String(observation?.text || '');
+  const url = String(observation?.url || '');
+  if (/consent\.google|antes de continuar|before you continue|aceitar todos os cookies|accept all cookies/i.test(url + ' ' + text)) {
+    return 'consent';
+  }
+  return null;
+}
+
+/**
+ * Atalho de site conhecido no navegador real: abre direto o endereço oficial
+ * (sem depender de buscador) e pausa para o Israel se cair em login/captcha.
+ */
+async function openKnownSite(body, emit, site) {
+  const { sessionId } = await ensureBrowserSession(body, emit);
+  emit('status', { text: `Abrindo ${site.name} no navegador real…` });
+  await nav.goto(sessionId, site.url);
+  const observation = await nav.observe(sessionId);
+  try { emit('browser_status', { sessionId, status: nav.status(sessionId) }); } catch { /* polling do cartão */ }
+  const blocker = detectPageBlocker(observation);
+  if (blocker) {
+    nav.setMode(sessionId, 'manual');
+    const summary = blockerSummary(blocker, site.name);
+    emit('need_user', { text: summary, url: observation.url, blocker, sessionId, status: nav.status(sessionId) });
+    return { sessionId, summary, url: observation.url, needUser: true, blocker };
+  }
+  return {
+    sessionId,
+    url: observation.url,
+    needUser: false,
+    blocker: null,
+    summary: `Abri o ${site.name} para você — a tela está espelhada aqui na conversa. Me diga o que você quer que eu faça lá dentro, ou toque em “Assumir controle” para mexer você mesmo.`,
+  };
+}
+
+/**
+ * Última rota de busca: abrir o buscador no navegador real (Chrome de
+ * verdade passa onde o fetch do servidor gratuito é recusado) e extrair os
+ * resultados da página observada. Captcha/consentimento pausa para o Israel.
+ */
+async function searchViaBrowser(body, emit, query, { preferGoogle = false } = {}) {
+  const { sessionId } = await ensureBrowserSession(body, emit);
+  const engine = preferGoogle ? 'Google' : 'Bing';
+  const searchUrl = preferGoogle
+    ? `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=pt-BR`
+    : `https://www.bing.com/search?q=${encodeURIComponent(query)}&setlang=pt-BR&cc=BR`;
+  emit('status', { text: `Os buscadores recusaram o servidor; pesquisando no ${engine} pelo navegador real…` });
+  await nav.goto(sessionId, searchUrl);
+  const observation = await nav.observe(sessionId);
+  try { emit('browser_status', { sessionId, status: nav.status(sessionId) }); } catch { /* polling do cartão */ }
+  const blocker = detectPageBlocker(observation);
+  if (blocker) {
+    nav.setMode(sessionId, 'manual');
+    const summary = blockerSummary(blocker, engine);
+    emit('need_user', { text: summary, url: observation.url, blocker, sessionId, status: nav.status(sessionId) });
+    return { sessionId, needUser: true, blocker, summary, url: observation.url, results: [] };
+  }
+  const internal = /(^|\.)(google\.[a-z.]+|bing\.com|microsoft\.com|gstatic\.com)$/i;
+  const results = [];
+  for (const el of observation.elements || []) {
+    if (!el.href || !/^https?:\/\//i.test(el.href)) continue;
+    let host = '';
+    try { host = new URL(el.href).hostname; } catch { continue; }
+    if (internal.test(host)) continue;
+    const title = String(el.text || '').trim();
+    if (title.length < 4) continue;
+    if (results.some(r => r.url === el.href)) continue;
+    results.push({ title: title.slice(0, 180), url: el.href, snippet: '' });
+    if (results.length >= 8) break;
+  }
+  console.log(`[RAEL busca] rota=navegador-real (${engine}) resultados=${results.length}`);
+  return { sessionId, needUser: false, blocker: null, engine, url: observation.url, results, pageText: observation.text || '' };
 }
 
 /* Confirmações de ação sensível aguardando o toque do Israel na tela. */
@@ -265,42 +379,39 @@ export function createServer() {
             if (!messages.length) throw new ProviderError('Mensagem vazia.', { code: 'empty' });
             const provider = resolveProvider(db, b, req);
             const lastUserMsg = [...messages].reverse().find(m => m.role === 'user');
+            const knownSite = lastUserMsg && !lastUserMsg.image ? detectKnownSite(lastUserMsg.content) : null;
+            const finishBrowser = (result, browserSessionId) => {
+              emit('token', { text: result.summary });
+              emit('done', {
+                text: result.summary, modelUsed: provider.model, fellBackFrom: null,
+                fallbackReason: null, attempts: [], failedModels: [],
+                sources: result.url ? [{ title: result.url, url: result.url }] : [],
+                browserSessionId, needUser: Boolean(result.needUser), blocker: result.blocker || null,
+                retryUrl: result.retryUrl || '',
+                browserStatus: (() => { try { return nav.status(browserSessionId); } catch { return null; } })(),
+              });
+              return res.end();
+            };
+            // Atalho de site conhecido ("Pesquise Facebook no Google", "abra o
+            // Instagram"): abre direto o endereço oficial, sem buscador.
+            if (knownSite && hasRemoteBrowser(b)) {
+              const opened = await openKnownSite(b, emit, knownSite);
+              return finishBrowser(opened, opened.sessionId);
+            }
             // Agente no navegador real: pedido de AGIR num site + token do Browserless/sessão ativa.
             if (lastUserMsg && detectBrowserTask(lastUserMsg.content)) {
-              const hasRemote = Boolean(b.browserlessToken) || Boolean(b.browserSessionId && nav.sessionInfo(b.browserSessionId));
-              if (hasRemote) {
-                let browserSessionId = b.browserSessionId;
-                let browserStatus = null;
-                if (!browserSessionId || !nav.sessionInfo(browserSessionId)) {
-                  emit('status', { text: 'Ligando o navegador real (Chrome no Browserless)…' });
-                  const started = await nav.startSession({ browserlessToken: b.browserlessToken });
-                  browserSessionId = started.id;
-                  browserStatus = started;
-                } else {
-                  // Sessão gratuita pode ter fechado entre uma mensagem e outra:
-                  // recupera antes de agir, sem mostrar erro técnico.
-                  browserStatus = await nav.ensureAlive(browserSessionId, { browserlessToken: b.browserlessToken });
-                }
-                // O cartão espelhado aparece na própria conversa já aqui.
-                emit('browser_session', { sessionId: browserSessionId, status: browserStatus });
+              if (hasRemoteBrowser(b)) {
+                const { sessionId: browserSessionId } = await ensureBrowserSession(b, emit);
                 const result = await runBrowserAgent({
                   sessionId: browserSessionId,
                   instruction: lastUserMsg.content,
+                  initialUrl: knownSite?.url || '',
                   decide: (prompt) => chatOnce(provider, prompt),
                   emit,
                   requestConfirmation: (text) => requestChatConfirmation(emit, text),
                   signal: ctrl.signal,
                 });
-                emit('token', { text: result.summary });
-                emit('done', {
-                  text: result.summary, modelUsed: provider.model, fellBackFrom: null,
-                  fallbackReason: null, attempts: [], failedModels: [],
-                  sources: result.url ? [{ title: result.url, url: result.url }] : [],
-                  browserSessionId, needUser: Boolean(result.needUser), blocker: result.blocker || null,
-                  retryUrl: result.retryUrl || '',
-                  browserStatus: (() => { try { return nav.status(browserSessionId); } catch { return null; } })(),
-                });
-                return res.end();
+                return finishBrowser(result, browserSessionId);
               }
               // Sem navegador real ativado: explica como ativar, sem fingir que agiu.
               lastUserMsg.content += '\n\n[AVISO DO SISTEMA: o Israel pediu para AGIR num site, mas o navegador real ainda não está ativado (falta o token gratuito do Browserless). Explique de forma curta e amigável: para você clicar/preencher/fazer login em qualquer site, ele precisa criar a conta gratuita sem cartão em browserless.io/sign-up, copiar o token e colar em Ajustes → Navegador real. Enquanto isso, você já consegue ler sites públicos e pesquisar na web aqui no chat, e login simples na aba Sites. Não finja que executou a ação.]';
@@ -308,9 +419,37 @@ export function createServer() {
             // Sites no chat: URL colada = ler a página; pedido de pesquisa = buscar na web.
             const lastUser = [...messages].reverse().find(m => m.role === 'user');
             let sources = [];
+            let browserSessionId = '';
             if (lastUser && !lastUser.image) {
-              const web = await buildWebContext(lastUser.content, { emit, webSessionId: b.webSessionId });
-              if (web) {
+              const web = await buildWebContext(lastUser.content, {
+                emit,
+                webSessionId: b.webSessionId,
+                // Site conhecido sem navegador real: lê o endereço oficial no leitor.
+                forcedUrl: knownSite && !hasRemoteBrowser(b) ? knownSite.url : '',
+              });
+              if (web?.searchFailed && hasRemoteBrowser(b)) {
+                // Última rota: pesquisar pelo navegador real (Chrome de verdade).
+                const viaBrowser = await searchViaBrowser(b, emit, web.query, {
+                  preferGoogle: /\bgoogle\b/i.test(lastUser.content),
+                });
+                browserSessionId = viaBrowser.sessionId;
+                if (viaBrowser.needUser) return finishBrowser(viaBrowser, viaBrowser.sessionId);
+                if (viaBrowser.results.length) {
+                  sources = viaBrowser.results.map(r => ({ title: r.title, url: r.url }));
+                  emit('sources', { sources, note: '' });
+                  const context = [
+                    `RESULTADOS DA PESQUISA NA WEB (${viaBrowser.engine} pelo navegador real) para “${web.query}”:`,
+                    ...viaBrowser.results.map((r, i) => `${i + 1}. ${r.title} — ${r.url}`),
+                    '',
+                    'TEXTO VISÍVEL DA PÁGINA DE RESULTADOS:',
+                    String(viaBrowser.pageText || '').slice(0, 6000),
+                  ].join('\n');
+                  lastUser.content = `${lastUser.content}\n${WEB_CONTEXT_INSTRUCTION}\n\n${context}`;
+                } else {
+                  sources = web.sources;
+                  lastUser.content = `${lastUser.content}\n${WEB_CONTEXT_INSTRUCTION}\n\n${web.context}`;
+                }
+              } else if (web) {
                 sources = web.sources;
                 lastUser.content = `${lastUser.content}\n${WEB_CONTEXT_INSTRUCTION}\n\n${web.context}`;
               }
@@ -320,7 +459,15 @@ export function createServer() {
               signal: ctrl.signal,
               onStatus: (text) => emit('status', { text }),
             });
-            emit('done', { text: r.text, modelUsed: r.modelUsed, fellBackFrom: r.fellBackFrom, fallbackReason: r.fallbackReason, attempts: r.attempts, failedModels: r.failedModels || [], sources });
+            emit('done', {
+              text: r.text, modelUsed: r.modelUsed, fellBackFrom: r.fellBackFrom,
+              fallbackReason: r.fallbackReason, attempts: r.attempts,
+              failedModels: r.failedModels || [], sources,
+              ...(browserSessionId ? {
+                browserSessionId,
+                browserStatus: (() => { try { return nav.status(browserSessionId); } catch { return null; } })(),
+              } : {}),
+            });
           } catch (e) {
             if (e.name !== 'AbortError') {
               const friendly = e instanceof BrowserError ? friendlyBrowserError(e) : null;

@@ -84,10 +84,10 @@ const describe = (d, observation) => {
  */
 export async function runBrowserAgent({
   sessionId, instruction, decide, emit = () => {}, requestConfirmation = async () => false,
-  maxSteps = 12, signal,
+  maxSteps = 12, signal, initialUrl = '',
 }) {
   const history = [];
-  const urls = extractUrls(instruction);
+  const urls = initialUrl ? [initialUrl] : extractUrls(instruction);
   const emitStatus = () => {
     try { emit('browser_status', { sessionId, status: nav.status(sessionId) }); } catch { /* cartão tenta de novo no polling */ }
   };

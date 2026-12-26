@@ -8,7 +8,8 @@ import { randomBytes } from 'node:crypto';
 /**
  * Acesso real a sites da RAEL.AI (v0.3) — sem navegador pesado:
  *  - leitura de páginas públicas (fetch + extração de texto/links/formulários);
- *  - pesquisa na web por buscadores públicos sem chave (DuckDuckGo/Bing);
+ *  - pesquisa na web por vários buscadores públicos sem chave, em cadeia
+ *    (se um recusa o IP do servidor gratuito, tenta o próximo);
  *  - login em sites simples por formulário, com cookies de sessão só em
  *    memória temporária (senha nunca é gravada, nem em disco nem em log).
  *
@@ -476,79 +477,173 @@ export async function readPage(rawUrl, opts = {}) {
   };
 }
 
-/* ---------------- Pesquisa na web (sem chave) ---------------- */
+/* ---------------- Pesquisa na web (sem chave, em cadeia) ---------------- */
+
+/**
+ * Buscadores costumam recusar pedidos vindos do IP de servidores gratuitos
+ * (Render etc.): 403, captcha ou página vazia. Por isso a busca tenta várias
+ * rotas públicas sem chave, em ordem, até uma devolver resultados legíveis.
+ * Se todas recusarem, o servidor ainda pode buscar pelo navegador real
+ * (Browserless) — ver server.mjs.
+ */
+export const SEARCH_USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+
+const SEARCH_HOSTS = /(^|\.)(duckduckgo\.com|bing\.com|microsoft\.com|google\.[a-z.]+|mojeek\.com|brave\.com|ecosia\.org|yahoo\.com|startpage\.com)$/i;
+
+/** Desembrulha links de redirecionamento dos buscadores até o destino real. */
+function unwrapSearchUrl(raw) {
+  let u;
+  const decoded = decodeEntities(String(raw || '').trim());
+  try { u = new URL(decoded.startsWith('//') ? 'https:' + decoded : decoded); } catch { return null; }
+  const uddg = u.searchParams.get('uddg'); // DuckDuckGo /l/?uddg=<url>
+  if (uddg) { try { u = new URL(uddg); } catch { return null; } }
+  const ru = /\/RU=([^/]+)/.exec(u.pathname); // Yahoo /.../RU=<url codificada>/...
+  if (ru && /yahoo\./i.test(u.hostname)) {
+    try { u = new URL(decodeURIComponent(ru[1])); } catch { /* mantém */ }
+  }
+  const bingU = u.searchParams.get('u'); // Bing /ck/a?...&u=a1<base64url>
+  if (bingU && /bing\.com$/i.test(u.hostname) && bingU.startsWith('a1')) {
+    try {
+      const target = Buffer.from(bingU.slice(2).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+      if (/^https?:\/\//i.test(target)) u = new URL(target);
+    } catch { /* mantém */ }
+  }
+  if (!['http:', 'https:'].includes(u.protocol)) return null;
+  if (SEARCH_HOSTS.test(u.hostname)) return null; // só resultados externos ao buscador
+  return u;
+}
 
 export function parseSearchResults(html, engine = 'duckduckgo') {
+  const source = String(html || '');
   const results = [];
   const push = (title, url, snippet) => {
-    title = stripTags(title);
-    snippet = stripTags(snippet || '');
-    if (!title || !url) return;
-    let u;
-    const raw = decodeEntities(url);
-    try { u = new URL(raw.startsWith('//') ? 'https:' + raw : raw); } catch { return; }
-    // DuckDuckGo embrulha o destino em /l/?uddg=<url>
-    const uddg = u.searchParams.get('uddg');
-    if (uddg) { try { u = new URL(uddg); } catch { return; } }
-    if (!['http:', 'https:'].includes(u.protocol)) return;
-    if (/(duckduckgo|bing|microsoft|google)\./i.test(u.hostname) && engine !== 'generic') {
-      // mantém só resultados externos ao buscador
-      if (/duckduckgo\.com|bing\.com/.test(u.hostname)) return;
-    }
+    const cleanTitle = stripTags(title).slice(0, 180);
+    const u = unwrapSearchUrl(url);
+    if (!cleanTitle || !u) return;
     if (results.some(r => r.url === u.toString())) return;
-    results.push({ title: title.slice(0, 180), url: u.toString(), snippet: snippet.slice(0, 320) });
+    results.push({ title: cleanTitle, url: u.toString(), snippet: stripTags(snippet || '').slice(0, 320) });
   };
-
-  if (engine === 'bing') {
-    for (const m of String(html).matchAll(/<li class="b_algo"[\s\S]*?<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?(?:<p[^>]*>([\s\S]*?)<\/p>)?/gi)) {
-      push(m[2], m[1], m[3]);
+  const collect = (re, titleIdx, urlIdx, snippetIdx) => {
+    for (const m of source.matchAll(re)) {
+      push(m[titleIdx], m[urlIdx], snippetIdx ? m[snippetIdx] : '');
       if (results.length >= 8) break;
     }
     return results;
-  }
-  // DuckDuckGo HTML / Lite
-  const anchors = [...String(html).matchAll(/<a\b[^>]*class="[^"]*result(?:__a|-link)[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)];
-  const snippets = [...String(html).matchAll(/class="[^"]*result(?:__snippet|-snippet)[^"]*"[^>]*>([\s\S]*?)<\/(?:a|td|div)>/gi)]
-    .map(m => m[1]);
-  anchors.forEach((m, i) => push(m[2], m[1], snippets[i]));
-  if (!results.length) {
-    // Formato lite: links simples em tabela
-    for (const m of String(html).matchAll(/<a\b[^>]*href="(\/\/duckduckgo\.com\/l\/\?[^"]+|https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)) {
-      push(m[2], m[1].startsWith('//') ? 'https:' + m[1] : m[1], '');
-      if (results.length >= 8) break;
+  };
+
+  switch (engine) {
+    case 'bing':
+      collect(/<li class="b_algo"[\s\S]*?<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]{0,900}?<p[^>]*>([\s\S]*?)<\/p>/gi, 2, 1, 3);
+      if (!results.length) collect(/<li class="b_algo"[\s\S]*?<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, 2, 1, 0);
+      return results;
+    case 'mojeek':
+      // <a class="title" href="…">Título</a> … <p class="s">trecho</p>
+      collect(/<a\b[^>]*class="[^"]*\btitle\b[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]{0,600}?<p class="s"[^>]*>([\s\S]*?)<\/p>/gi, 2, 1, 3);
+      if (!results.length) collect(/<a\b[^>]*href="([^"]+)"[^>]*class="[^"]*\btitle\b[^"]*"[^>]*>([\s\S]*?)<\/a>/gi, 2, 1, 0);
+      return results;
+    case 'brave':
+      collect(/<a\b[^>]*href="([^"]+)"[^>]*>[\s\S]{0,300}?<div class="[^"]*\btitle\b[^"]*"[^>]*>([\s\S]*?)<\/div>[\s\S]{0,900}?<div class="[^"]*snippet-description[^"]*"[^>]*>([\s\S]*?)<\/div>/gi, 2, 1, 3);
+      if (!results.length) {
+        collect(/<a\b[^>]*class="[^"]*result-header[^"]*"[^>]*href="([^"]+)"[^>]*>[\s\S]{0,300}?<span class="[^"]*snippet-title[^"]*"[^>]*>([\s\S]*?)<\/span>/gi, 2, 1, 0);
+      }
+      return results;
+    case 'ecosia':
+      collect(/<a\b[^>]*class="[^"]*result__link[^"]*"[^>]*href="([^"]+)"[^>]*>[\s\S]{0,400}?<h2[^>]*>([\s\S]*?)<\/h2>[\s\S]{0,900}?<p[^>]*class="[^"]*result__description[^"]*"[^>]*>([\s\S]*?)<\/p>/gi, 2, 1, 3);
+      if (!results.length) collect(/<h2[^>]*class="[^"]*result__title[^"]*"[^>]*>\s*<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, 2, 1, 0);
+      return results;
+    case 'yahoo':
+      collect(/<h3[^>]*class="[^"]*\btitle\b[^"]*"[^>]*>\s*<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]{0,900}?<p[^>]*>([\s\S]*?)<\/p>/gi, 2, 1, 3);
+      if (!results.length) collect(/<a\b[^>]*href="(https:\/\/r\.search\.yahoo\.com\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, 2, 1, 0);
+      return results;
+    case 'startpage':
+      collect(/<a\b[^>]*class="[^"]*result-link[^"]*"[^>]*href="([^"]+)"[^>]*>[\s\S]{0,400}?<h2[^>]*>([\s\S]*?)<\/h2>[\s\S]{0,900}?<p[^>]*class="[^"]*description[^"]*"[^>]*>([\s\S]*?)<\/p>/gi, 2, 1, 3);
+      if (!results.length) collect(/<h2[^>]*>\s*<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, 2, 1, 0);
+      return results;
+    case 'generic': {
+      // Último recurso: títulos clicáveis (h2/h3 com link) de qualquer buscador.
+      collect(/<h[23]\b[^>]*>\s*<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, 2, 1, 0);
+      return results;
+    }
+    default: { // duckduckgo (html e lite)
+      const anchors = [...source.matchAll(/<a\b[^>]*class="[^"]*result(?:__a|-link)[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)];
+      const snippets = [...source.matchAll(/class="[^"]*result(?:__snippet|-snippet)[^"]*"[^>]*>([\s\S]*?)<\/(?:a|td|div)>/gi)]
+        .map(m => m[1]);
+      anchors.forEach((m, i) => push(m[2], m[1], snippets[i]));
+      if (!results.length) {
+        // Formato lite: links simples em tabela
+        collect(/<a\b[^>]*href="(\/\/duckduckgo\.com\/l\/\?[^"]+|https?:\/\/[^"]+)"[^>]*>([\s\S]*?)<\/a>/gi, 2, 1, 0);
+      }
+      return results.slice(0, 8);
     }
   }
-  return results.slice(0, 8);
 }
 
-const SEARCH_ENGINES = [
-  { name: 'DuckDuckGo', url: q => `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`, parse: 'duckduckgo' },
-  { name: 'DuckDuckGo Lite', url: q => `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}`, parse: 'duckduckgo' },
-  { name: 'Bing', url: q => `https://www.bing.com/search?q=${encodeURIComponent(q)}&setlang=pt-BR`, parse: 'bing' },
+/** A página do buscador é uma recusa (captcha/anomalia/consentimento)? */
+export function isSearchRefusal(html) {
+  const low = String(html || '').toLowerCase();
+  return /captcha|anomaly|verify you are human|verifique que você é humano|are you a robot|unusual traffic|tráfego incomum|please enable javascript|consent\.|before you continue|antes de continuar/.test(low);
+}
+
+export const SEARCH_ROUTES = [
+  { name: 'Mojeek', parse: 'mojeek', url: q => `https://www.mojeek.com/search?q=${encodeURIComponent(q)}&fmt=brave` },
+  { name: 'DuckDuckGo', parse: 'duckduckgo', url: q => `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}&kl=br-pt` },
+  { name: 'Brave Search', parse: 'brave', url: q => `https://search.brave.com/search?q=${encodeURIComponent(q)}&country=br&search_lang=pt-br` },
+  { name: 'Ecosia', parse: 'ecosia', url: q => `https://www.ecosia.org/search?q=${encodeURIComponent(q)}` },
+  { name: 'Bing', parse: 'bing', url: q => `https://www.bing.com/search?q=${encodeURIComponent(q)}&setlang=pt-BR&cc=BR` },
+  { name: 'Yahoo Search', parse: 'yahoo', url: q => `https://br.search.yahoo.com/search?p=${encodeURIComponent(q)}` },
+  { name: 'DuckDuckGo Lite', parse: 'duckduckgo', url: q => `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(q)}&kl=br-pt` },
+  { name: 'Startpage', parse: 'startpage', url: q => `https://www.startpage.com/sp/search?query=${encodeURIComponent(q)}&language=portugues` },
 ];
 
-export async function searchWeb(query, { allowLocal = false, timeoutMs = TIMEOUT_MS } = {}) {
+const SEARCH_ROUTE_TIMEOUT_MS = 6000;
+
+export async function searchWeb(query, { allowLocal = false, timeoutMs = SEARCH_ROUTE_TIMEOUT_MS, routes = null } = {}) {
   const q = String(query || '').trim().slice(0, 300);
   if (!q) throw new WebError('Me diga o que pesquisar.', { code: 'empty_query' });
-  // Endpoint alternativo só para testes locais (flag interna, fora de produção).
+  // Endpoints alternativos só para testes locais (flag interna, fora de produção).
   const override = process.env.NODE_ENV !== 'production' ? process.env.RAEL_SEARCH_ENDPOINT : '';
-  const engines = override
-    ? [{ name: 'Busca (teste)', url: () => override.replace('{q}', encodeURIComponent(q)), parse: 'duckduckgo' }]
-    : SEARCH_ENGINES;
-  let lastError = null;
-  for (const engine of engines) {
+  const chain = routes
+    || (override
+      ? [{ name: 'Busca (teste)', parse: 'duckduckgo', url: () => override.replace('{q}', encodeURIComponent(q)) }]
+      : SEARCH_ROUTES);
+  const tried = [];
+  for (const route of chain) {
+    const target = typeof route.url === 'function' ? route.url(q) : String(route.url).replace('{q}', encodeURIComponent(q));
     try {
-      const page = await fetchPage(engine.url(q), { allowLocal, timeoutMs });
-      if (page.status >= 400) { lastError = new WebError(`${engine.name} respondeu ${page.status}.`); continue; }
-      const results = parseSearchResults(page.text, engine.parse);
-      if (results.length) return { query: q, engine: engine.name, results };
-      lastError = new WebError(`${engine.name} não retornou resultados legíveis.`);
+      const page = await fetchPage(target, {
+        allowLocal,
+        timeoutMs,
+        headers: {
+          'User-Agent': SEARCH_USER_AGENT,
+          'Accept-Language': 'pt-BR,pt;q=0.9,en;q=0.6',
+          Referer: (() => { try { return new URL(target).origin + '/'; } catch { return undefined; } })(),
+        },
+      });
+      if (page.status >= 400) {
+        tried.push(route.name);
+        console.log(`[RAEL busca] rota=${route.name} falhou status=${page.status}`);
+        continue;
+      }
+      if (isSearchRefusal(page.text)) {
+        tried.push(route.name);
+        console.log(`[RAEL busca] rota=${route.name} recusou (verificação anti-robô)`);
+        continue;
+      }
+      const results = parseSearchResults(page.text, route.parse);
+      if (results.length) {
+        console.log(`[RAEL busca] rota=${route.name} ok resultados=${results.length}`);
+        return { query: q, engine: route.name, results, tried };
+      }
+      tried.push(route.name);
+      console.log(`[RAEL busca] rota=${route.name} sem resultados legíveis`);
     } catch (e) {
-      lastError = e;
+      tried.push(route.name);
+      console.log(`[RAEL busca] rota=${route.name} falhou motivo=${e.code || e.message}`);
     }
   }
   throw new WebError(
-    'Não consegui pesquisar na web agora (os buscadores gratuitos recusaram ou estão fora do ar). Tente de novo em instantes — não vou inventar resultados.',
+    `Não consegui pesquisar na web agora: tentei ${tried.join(', ')} e todos recusaram o servidor gratuito ou estão fora do ar. `
+    + 'Você pode abrir um site direto pela aba “Sites”, ou me pedir de novo em instantes — não vou inventar resultados.',
     { code: 'search_failed' },
   );
 }
@@ -574,16 +669,71 @@ export function extractUrls(text) {
 export function detectSearchQuery(text) {
   const t = String(text || '').trim();
   const patterns = [
+    // "pesquise no Google Facebook" / "busque na web preço de fone"
+    /(?:pesquise|pesquisa|procure|procurar|busque|buscar|pesquisar)\s+(?:na (?:web|internet|rede)|no google|no bing)\s+(?:sobre\s+|por\s+)?(.+)$/i,
     /^(?:por favor,?\s*)?(?:pesquise|pesquisa|procure|procurar|busque|buscar|pesquisar)\s+(?:na (?:web|internet|rede)\s+)?(?:sobre\s+|por\s+)?(.+)$/i,
-    /(?:pesquise|procure|busque|pesquisar|procurar|buscar)\s+(?:na (?:web|internet|rede)|no google)\s+(?:sobre\s+|por\s+)?(.+)$/i,
     /^(?:quais?\s+(?:são|é)\s+)?(?:as\s+)?(?:notícias|novidades)\s+(?:de hoje\s+)?(?:sobre\s+)?(.+)$/i,
     /^(?:qual\s+(?:é|tá|está)\s+)?(?:o\s+)?(?:preço|cotação|valor)\s+(?:atual\s+)?(?:do|da|de)\s+(.+)$/i,
   ];
   for (const re of patterns) {
     const m = re.exec(t);
     if (m?.[1]) {
-      const q = m[1].replace(/[?.!]+$/, '').trim();
+      // "pesquise Facebook no Google" → a consulta é "Facebook".
+      const q = m[1]
+        .replace(/\s+(?:no google|no bing|na web|na internet|na rede)\s*$/i, '')
+        .replace(/[?.!]+$/, '')
+        .trim();
       if (q.length >= 2) return q.slice(0, 200);
+    }
+  }
+  return null;
+}
+
+/* ---------------- Atalhos de sites conhecidos ---------------- */
+
+/** Sites populares que ela abre direto, sem depender de buscador. */
+export const KNOWN_SITES = [
+  { name: 'Facebook', url: 'https://www.facebook.com/', aliases: ['facebook', 'face'] },
+  { name: 'Instagram', url: 'https://www.instagram.com/', aliases: ['instagram', 'insta'] },
+  { name: 'YouTube', url: 'https://www.youtube.com/', aliases: ['youtube', 'you tube'] },
+  { name: 'WhatsApp Web', url: 'https://web.whatsapp.com/', aliases: ['whatsapp web', 'whatsapp', 'zap'] },
+  { name: 'Gmail', url: 'https://mail.google.com/', aliases: ['gmail'] },
+  { name: 'Google', url: 'https://www.google.com/', aliases: ['google'] },
+  { name: 'TikTok', url: 'https://www.tiktok.com/', aliases: ['tiktok', 'tik tok'] },
+  { name: 'X (Twitter)', url: 'https://x.com/', aliases: ['twitter'] },
+  { name: 'Mercado Livre', url: 'https://www.mercadolivre.com.br/', aliases: ['mercado livre', 'mercadolivre'] },
+  { name: 'Amazon', url: 'https://www.amazon.com.br/', aliases: ['amazon'] },
+  { name: 'Shopee', url: 'https://shopee.com.br/', aliases: ['shopee'] },
+  { name: 'Netflix', url: 'https://www.netflix.com/', aliases: ['netflix'] },
+  { name: 'Spotify', url: 'https://open.spotify.com/', aliases: ['spotify'] },
+  { name: 'GitHub', url: 'https://github.com/', aliases: ['github'] },
+];
+
+const normalizeText = (s) => String(s || '')
+  .toLowerCase()
+  .normalize('NFD')
+  .replace(/[̀-ͯ]/g, '');
+
+/**
+ * "Pesquise Facebook no Google", "abra o Instagram", "entre no meu Gmail":
+ * o site conhecido é o destino — abre direto o endereço oficial.
+ * Só dispara quando o site é o objeto do pedido (não em "pesquise preço
+ * de fone no mercado livre", que é busca de verdade).
+ */
+export function detectKnownSite(text) {
+  const t = normalizeText(text).trim().replace(/[?.!]+$/, '');
+  if (!t || /https?:\/\//.test(t)) return null;
+  const verbs = '(?:abra|abrir|entre|entrar|acesse|acessar|visite|visitar|pesquise|pesquisa|pesquisar|procure|procurar|busque|buscar|vai|va|quero|mostre|mostra)';
+  for (const site of KNOWN_SITES) {
+    for (const alias of site.aliases) {
+      const a = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const patterns = [
+        // "pesquise facebook no google" / "abra o facebook" / "entre no meu instagram"
+        new RegExp(`^${verbs}\\s+(?:o\\s+|a\\s+|no\\s+|na\\s+|meu\\s+|minha\\s+|o meu\\s+|a minha\\s+|no meu\\s+|na minha\\s+)?${a}(?:\\s+(?:no google|no bing|na web|na internet|pra mim|para mim|ai|agora))?$`),
+        // "pesquise no google o facebook"
+        new RegExp(`^(?:pesquise|pesquisa|pesquisar|procure|procurar|busque|buscar)\\s+(?:no google|no bing|na web|na internet)\\s+(?:o\\s+|a\\s+)?${a}$`),
+      ];
+      if (patterns.some(re => re.test(t))) return { name: site.name, url: site.url };
     }
   }
   return null;
