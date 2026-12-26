@@ -1,4 +1,4 @@
-/* RAEL.AI v0.3.1 — visual mobile-first, conversa em primeiro lugar */
+/* RAEL.AI v0.3.2 — visual mobile-first, conversa em primeiro lugar */
 :root {
   --bg: #f7f7fb; --surface: #ffffff; --surface-2: #efeff6;
   --text: #17171f; --muted: #6b6b7d; --border: #e3e3ee;
@@ -342,7 +342,6 @@ details.card summary { font-weight: 700; color: inherit; }
   background: var(--warn-bg); border: 1px solid var(--border);
 }
 .confirm-box p { margin: 0 0 10px; line-height: 1.45; }
-.browser-screen { cursor: pointer; aspect-ratio: 430 / 932; object-fit: contain; }
 
 
 /* Cartão do navegador real espelhado: mesmo componente no chat e em Sites */
@@ -370,12 +369,60 @@ details.card summary { font-weight: 700; color: inherit; }
 }
 .browser-url-input:focus, .browser-type-input:focus, .browser-instruct-input:focus { border-color: var(--accent); }
 .browser-nav-btn { padding: 10px 12px; flex: none; }
-.browser-live-screen {
-  width: 100%; display: block; border: 1px solid var(--border);
-  border-radius: 14px; background: #fff; aspect-ratio: 430 / 932;
-  object-fit: contain; cursor: default; touch-action: manipulation;
+.browser-screen-stage {
+  --screen-ratio: 0.461;
+  position: relative; width: fit-content; max-width: 100%;
+  margin: 0 auto 10px; border-radius: 14px; overflow: hidden;
+  background: #fff; line-height: 0;
 }
-.browser-live-screen.manual { cursor: pointer; outline: 3px solid #f59e0b; outline-offset: 1px; }
+.browser-screen-stage[hidden] { display: none; }
+.browser-live-screen {
+  display: block; width: auto; height: auto;
+  max-width: 100%; max-height: 64dvh;
+  border: 1px solid var(--border); border-radius: 14px; background: #fff;
+  object-fit: contain; cursor: default; touch-action: manipulation;
+  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+  -webkit-user-drag: none;
+}
+.browser-screen-stage.manual .browser-live-screen,
+.browser-live-screen.manual {
+  cursor: pointer; outline: 3px solid #f59e0b; outline-offset: -3px;
+  /* No controle manual, o dedo comanda a página remota — a RAEL.AI não rola junto. */
+  touch-action: none;
+}
+.browser-screen-stage.touching { box-shadow: 0 0 0 4px rgba(245, 158, 11, .35); }
+.browser-touch-marker {
+  position: absolute; z-index: 3; width: 34px; height: 34px;
+  border: 3px solid #f59e0b; border-radius: 50%;
+  background: rgba(245, 158, 11, .22);
+  transform: translate(-50%, -50%); pointer-events: none;
+}
+.browser-touch-marker.dragging { background: rgba(124, 58, 237, .25); border-color: var(--accent); }
+.browser-touch-marker.pulse { animation: browser-touch-pulse .45s ease-out; }
+@keyframes browser-touch-pulse {
+  from { box-shadow: 0 0 0 0 rgba(245, 158, 11, .55); }
+  to { box-shadow: 0 0 0 18px rgba(245, 158, 11, 0); }
+}
+.browser-gesture-hint {
+  position: absolute; z-index: 2; left: 50%; bottom: 10px;
+  transform: translateX(-50%); white-space: nowrap;
+  background: rgba(15, 23, 42, .82); color: #fff;
+  border-radius: 999px; padding: 7px 11px;
+  font-size: .78rem; font-weight: 700; line-height: 1.2;
+  pointer-events: none;
+}
+.browser-gesture-hint[hidden] { display: none; }
+.browser-type-status {
+  margin: -2px 0 10px; padding: 9px 11px; border-radius: 11px;
+  background: var(--surface-2); color: var(--muted);
+  font-size: .88rem; font-weight: 650; line-height: 1.35;
+}
+.browser-type-status.err { color: var(--danger); background: var(--danger-bg, var(--surface-2)); }
+.browser-type-status[hidden] { display: none; }
+.browser-type-form .btn.ready {
+  background: #16a34a; border-color: #16a34a; color: #fff;
+  box-shadow: 0 0 0 3px rgba(22, 163, 74, .22);
+}
 .browser-live-status { margin: 10px 0; font-weight: 600; }
 .browser-live-actions {
   display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px;

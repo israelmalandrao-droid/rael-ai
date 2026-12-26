@@ -1,4 +1,4 @@
-/* RAEL.AI v0.3.1 — conversa, sites de verdade (ler/pesquisar/login), chave no aparelho (BYOK). */
+/* RAEL.AI v0.3.2 — conversa, sites de verdade (ler/pesquisar/login), chave no aparelho (BYOK). */
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
@@ -1140,6 +1140,11 @@ let browserScreenshotUrl = '';
 let lastBrowserUrl = '';
 let lastRecoveryCount = 0;
 let manualMode = false;
+let browserGestureActive = false;
+let browserScreenshotBusy = false;
+let browserScreenshotPending = false;
+let browserActionQueue = Promise.resolve();
+let remoteFocusedField = null;
 let chatBrowserCard = null;
 const browserCards = new Set();
 
@@ -1232,6 +1237,7 @@ function clearBrowserSession(message = '') {
   manualMode = false;
   browserFailed = false;
   browserRetryUrl = '';
+  remoteFocusedField = null;
   sessionStorage.removeItem('rael.browserSession');
   if (message) browserMessage = message;
   renderBrowserCards();
@@ -1335,8 +1341,9 @@ async function browserMode(mode) {
   try {
     if (browserFailed) await recoverBrowser();
     const status = await browserApi('mode', { mode });
+    if (mode !== 'manual') remoteFocusedField = null;
     setBrowserStatus(status, mode === 'manual'
-      ? '🖐 Você está no controle. Toque na tela para clicar; digite sua senha você mesmo, direto no site.'
+      ? '🖐 Você está no controle: toque para clicar, arraste para rolar e toque num campo para digitar.'
       : '🤖 Controle devolvido pra IA. Peça algo no chat.');
     await refreshBrowserScreenshot();
   } catch (e) { handleBrowserError(e); }
@@ -1356,18 +1363,37 @@ async function browserGoto(url) {
   } catch (e) { handleBrowserError(e); }
   finally { browserBusy = false; renderBrowserCards(); }
 }
-async function browserAct(action, { manual = manualMode, message = '' } = {}) {
+function enqueueBrowserAction(task) {
+  const run = browserActionQueue.then(task, task);
+  // A fila nunca pode travar por causa de uma ação que falhou.
+  browserActionQueue = run.catch(() => {});
+  return run;
+}
+async function browserAct(action, { manual = manualMode, message = '', quiet = false, refreshDelay = 90 } = {}) {
   if (!browserId) { toast('Abra o navegador primeiro.'); return null; }
-  try {
-    const status = await browserApi('act', { manual, action });
-    setBrowserStatus(status, message);
-    setTimeout(refreshBrowserScreenshot, 450);
-    return status;
-  } catch (e) {
-    handleBrowserError(e);
-    setTimeout(refreshBrowserScreenshot, 450);
-    return null;
-  }
+  return enqueueBrowserAction(async () => {
+    try {
+      const status = await browserApi('act', { manual, action });
+      if (status?.actionResult?.focused) remoteFocusedField = status.actionResult.focused;
+      if (quiet) {
+        browserStatus = status;
+        browserId = status.id || browserId;
+        manualMode = status.mode === 'manual';
+        browserFailed = status.state === 'failed';
+        if (status.url && status.url !== 'about:blank') lastBrowserUrl = status.url;
+        renderBrowserCards();
+      } else {
+        setBrowserStatus(status, message);
+      }
+      if (refreshDelay !== null) setTimeout(refreshBrowserScreenshot, refreshDelay);
+      return status;
+    } catch (e) {
+      if (e?.code === 'no_focused_field') remoteFocusedField = { focused: false, editable: false };
+      handleBrowserError(e, { quiet });
+      if (refreshDelay !== null) setTimeout(refreshBrowserScreenshot, refreshDelay);
+      return null;
+    }
+  });
 }
 async function browserInstruct(instruction) {
   if (!browserId) { toast('Abra o navegador primeiro.'); return; }
@@ -1402,7 +1428,9 @@ async function browserInstruct(instruction) {
 }
 
 async function refreshBrowserScreenshot() {
-  if (!browserId) return;
+  if (!browserId || browserGestureActive) return;
+  if (browserScreenshotBusy) { browserScreenshotPending = true; return; }
+  browserScreenshotBusy = true;
   try {
     const token = browserToken();
     const res = await fetch(`/api/browser/${browserId}/screenshot`, {
@@ -1423,6 +1451,12 @@ async function refreshBrowserScreenshot() {
     renderBrowserCards();
   } catch (e) {
     handleBrowserError(e, { quiet: true });
+  } finally {
+    browserScreenshotBusy = false;
+    if (browserScreenshotPending) {
+      browserScreenshotPending = false;
+      setTimeout(refreshBrowserScreenshot, 60);
+    }
   }
 }
 async function refreshBrowserMirror() {
@@ -1448,8 +1482,8 @@ function browserMirrorVisible() {
 function startBrowserPolling() {
   if (!browserTimer) {
     browserTimer = setInterval(() => {
-      if (browserId && browserMirrorVisible()) refreshBrowserMirror();
-    }, 1500);
+      if (browserId && browserMirrorVisible() && !browserGestureActive) refreshBrowserMirror();
+    }, 1200);
   }
   if (!browserCountdownTimer) {
     browserCountdownTimer = setInterval(() => {
@@ -1491,9 +1525,15 @@ function createBrowserCard(kind = 'sites') {
   const openUrl = makeEl('button', 'btn', 'Abrir');
   urlForm.append(back, forward, reload, urlInput, openUrl);
 
+  const screenStage = makeEl('div', 'browser-screen-stage');
+  screenStage.hidden = true;
   const screen = makeEl('img', 'browser-screen browser-live-screen');
-  screen.alt = 'Tela ao vivo do navegador real';
-  screen.hidden = true;
+  screen.alt = 'Tela ao vivo do navegador real. No controle manual, toque para clicar e arraste para rolar.';
+  screen.draggable = false;
+  const touchMarker = makeEl('span', 'browser-touch-marker');
+  touchMarker.hidden = true;
+  const gestureHint = makeEl('span', 'browser-gesture-hint', '👆 toque = clicar · arraste = rolar');
+  screenStage.append(screen, touchMarker, gestureHint);
 
   const statusText = makeEl('p', 'result browser-live-status', 'Navegador desligado.');
 
@@ -1516,13 +1556,21 @@ function createBrowserCard(kind = 'sites') {
   typeInput.placeholder = 'Digitar na página';
   typeInput.autocomplete = 'off';
   typeInput.setAttribute('aria-label', 'Digitar na página');
+  typeInput.enterKeyHint = 'enter';
+  typeInput.autocapitalize = 'off';
+  typeInput.spellcheck = false;
   const showType = makeEl('button', 'btn ghost', 'Mostrar');
   showType.type = 'button';
-  const typeBtn = makeEl('button', 'btn', 'Digitar');
-  typeBtn.type = 'submit';
-  const enterBtn = makeEl('button', 'btn', 'Enter');
+  const backspaceBtn = makeEl('button', 'btn', '⌫ Apagar');
+  backspaceBtn.type = 'button';
+  backspaceBtn.setAttribute('aria-label', 'Apagar na página');
+  const typeBtn = makeEl('button', 'btn', '⌨ Digitar agora');
+  typeBtn.type = 'button';
+  const enterBtn = makeEl('button', 'btn primary', 'Enter ⏎');
   enterBtn.type = 'button';
-  typeForm.append(typeInput, showType, typeBtn, enterBtn);
+  const typeStatus = makeEl('p', 'browser-type-status', 'Toque num campo da página para digitar.');
+  typeStatus.setAttribute('aria-live', 'polite');
+  typeForm.append(typeInput, showType, backspaceBtn, typeBtn, enterBtn);
 
   const scrollRow = makeEl('div', 'btn-row browser-scroll-row');
   const scrollUp = makeEl('button', 'btn ghost', '⬆ Rolar para cima');
@@ -1544,10 +1592,10 @@ function createBrowserCard(kind = 'sites') {
   const tabs = makeEl('div', 'web-links browser-tabs');
   const hint = makeEl('p', 'muted small browser-live-hint');
 
-  card.append(head, urlForm, actions, screen, statusText, typeForm, scrollRow, instructDetails, tabs, hint);
+  card.append(head, urlForm, actions, screenStage, statusText, typeForm, typeStatus, scrollRow, instructDetails, tabs, hint);
   card._refs = {
-    state, urlForm, back, forward, reload, urlInput, screen, statusText,
-    open, take, give, retry, stop, typeForm, typeInput, showType, enterBtn,
+    state, urlForm, back, forward, reload, urlInput, screenStage, screen, touchMarker, gestureHint, statusText,
+    open, take, give, retry, stop, typeForm, typeInput, showType, backspaceBtn, typeBtn, enterBtn, typeStatus,
     scrollRow, scrollUp, scrollDownBtn, instructDetails, tabs, hint,
   };
   browserCards.add(card);
@@ -1564,68 +1612,373 @@ function createBrowserCard(kind = 'sites') {
   back.onclick = () => browserAct({ type: 'back' });
   forward.onclick = () => browserAct({ type: 'forward' });
   reload.onclick = () => browserAct({ type: 'reload' });
-  screen.addEventListener('click', async (e) => {
-    if (!browserId) return;
-    if (!manualMode) {
-      browserMessage = '🖐 Toque primeiro em “Assumir controle”. Depois é só tocar na tela para clicar no site.';
-      renderBrowserCards();
-      take.focus();
-      return;
-    }
-    const rect = screen.getBoundingClientRect();
-    const viewport = browserStatus?.viewport || { width: 1280, height: 800 };
-    const x = Math.round((e.clientX - rect.left) / rect.width * viewport.width);
-    const y = Math.round((e.clientY - rect.top) / rect.height * viewport.height);
-    await browserAct({ type: 'click', x, y }, { manual: true });
-  });
-  showType.onclick = () => {
-    const showing = typeInput.type === 'text';
-    typeInput.type = showing ? 'password' : 'text';
-    showType.textContent = showing ? 'Mostrar' : 'Esconder';
+  const touch = window.RaelBrowserTouch || {};
+  let gesture = null;
+  let sentTypeValue = '';
+  let composing = false;
+  let typeSyncQueued = false;
+  let suppressNextClick = false;
+
+  const setTypeStatus = (text, isError = false) => {
+    typeStatus.textContent = text;
+    typeStatus.classList.toggle('err', isError);
   };
-  const sendType = async ({ pressEnter = false } = {}) => {
-    const text = typeInput.value;
-    if (!browserId) { toast('Abra o navegador primeiro.'); return; }
+  const clearLocalType = () => {
+    typeInput.value = '';
+    sentTypeValue = '';
+    typeInput.type = 'password';
+    showType.textContent = 'Mostrar';
+  };
+  const requireManualForType = () => {
+    if (!browserId) { toast('Abra o navegador primeiro.'); return false; }
     if (!manualMode) {
       browserMessage = '🖐 Toque em “Assumir controle” antes de digitar na página.';
       renderBrowserCards();
       take.focus();
-      return;
+      return false;
     }
-    if (text) {
-      await browserAct({ type: 'type', text }, { manual: true });
-      typeInput.value = '';
-      typeInput.type = 'password';
-      showType.textContent = 'Mostrar';
-    }
-    if (pressEnter) await browserAct({ type: 'key', key: 'Enter' }, { manual: true });
+    return true;
   };
-  typeForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    sendType();
-  });
-  typeInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      sendType({ pressEnter: true });
+  const focusTypeInput = () => {
+    if (!requireManualForType()) return;
+    typeInput.focus({ preventScroll: false });
+    setTypeStatus(remoteFocusedField?.editable
+      ? '⌨ Digitando na página… cada letra vai direto para o campo do site.'
+      : '⌨ Toque primeiro no campo da página; depois digite aqui.');
+  };
+
+  const syncTypeToPage = async () => {
+    if (typeSyncQueued) return;
+    typeSyncQueued = true;
+    try {
+      // Reavalia até o campo local parar de mudar (digitação rápida/acento).
+      for (;;) {
+        const current = typeInput.value;
+        if (current === sentTypeValue) break;
+        if (!requireManualForType()) break;
+        const diff = touch.diffText
+          ? touch.diffText(sentTypeValue, current)
+          : { backspaces: sentTypeValue.length, insert: current };
+        let ok = true;
+        for (let i = 0; i < diff.backspaces; i += 1) {
+          const result = await browserAct(
+            { type: 'key', key: 'Backspace', requireFocused: true },
+            { manual: true, quiet: true, refreshDelay: null },
+          );
+          if (!result) { ok = false; break; }
+        }
+        if (ok && diff.insert) {
+          const result = await browserAct(
+            { type: 'type', text: diff.insert, requireFocused: true },
+            { manual: true, quiet: true, refreshDelay: 180 },
+          );
+          if (!result) ok = false;
+        }
+        if (!ok) {
+          setTypeStatus('⚠️ Toque primeiro no campo da página para digitar. Seu texto ficou guardado aqui.', true);
+          break;
+        }
+        sentTypeValue = current;
+        setTypeStatus('⌨ Digitando na página…');
+      }
+    } finally {
+      typeSyncQueued = false;
+      if (typeInput.value !== sentTypeValue && document.activeElement === typeInput && !composing) {
+        // Só tenta de novo se ainda estiver digitando; sem foco, espera o toque no campo.
+        setTimeout(syncTypeToPage, 120);
+      }
     }
-  });
-  enterBtn.onclick = async () => {
+  };
+
+  const sendRemoteKey = async (key) => {
+    if (!requireManualForType()) return null;
+    await syncTypeToPage();
+    const result = await browserAct(
+      { type: 'key', key, requireFocused: ['Enter', 'Backspace', 'Delete'].includes(key) },
+      { manual: true, quiet: true, refreshDelay: 100 },
+    );
+    if (!result && ['Enter', 'Backspace', 'Delete'].includes(key)) {
+      setTypeStatus('⚠️ Toque primeiro no campo da página para digitar.', true);
+    } else if (result) {
+      setTypeStatus(key === 'Enter' ? '⏎ Enter enviado para a página.' : '⌨ Digitando na página…');
+    }
+    return result;
+  };
+
+  const pointFromEvent = (clientX, clientY) => {
+    const rect = screen.getBoundingClientRect();
+    if (touch.mapPoint) {
+      return touch.mapPoint({
+        clientX,
+        clientY,
+        rect,
+        natural: { width: screen.naturalWidth, height: screen.naturalHeight },
+        viewport: browserStatus?.viewport || { width: 430, height: 932 },
+      });
+    }
+    const viewport = browserStatus?.viewport || { width: 430, height: 932 };
+    return {
+      x: Math.round((clientX - rect.left) / rect.width * viewport.width),
+      y: Math.round((clientY - rect.top) / rect.height * viewport.height),
+      inside: true,
+      relativeX: (clientX - rect.left) / rect.width,
+      relativeY: (clientY - rect.top) / rect.height,
+      scaleX: viewport.width / rect.width,
+      scaleY: viewport.height / rect.height,
+    };
+  };
+  const showTouchMarker = (point, dragging = false) => {
+    if (!point) return;
+    touchMarker.hidden = false;
+    touchMarker.style.left = `${Math.min(100, Math.max(0, point.relativeX * 100))}%`;
+    touchMarker.style.top = `${Math.min(100, Math.max(0, point.relativeY * 100))}%`;
+    touchMarker.classList.toggle('dragging', dragging);
+    touchMarker.classList.remove('pulse');
+    // Reinicia a animação de ondinhada a cada toque.
+    void touchMarker.offsetWidth;
+    touchMarker.classList.add('pulse');
+  };
+  const hideTouchMarkerSoon = () => {
+    setTimeout(() => { if (!gesture) touchMarker.hidden = true; }, 450);
+  };
+  const queueScroll = (dx, dy, point) => {
+    if (!dx && !dy) return;
+    browserAct(
+      { type: 'scroll', dx, dy, x: point?.x, y: point?.y },
+      { manual: true, quiet: true, refreshDelay: 140 },
+    );
+  };
+
+  const gestureStart = (clientX, clientY, pointerId = 'touch') => {
+    if (!browserId) return false;
     if (!manualMode) {
-      browserMessage = '🖐 Toque em “Assumir controle” antes de apertar Enter na página.';
+      browserMessage = '🖐 Toque primeiro em “Assumir controle”. Depois toque para clicar e arraste para rolar.';
       renderBrowserCards();
       take.focus();
+      return false;
+    }
+    const point = pointFromEvent(clientX, clientY);
+    if (!point?.inside) {
+      browserMessage = '👆 Toque dentro da tela do site para clicar.';
+      renderBrowserCards();
+      return false;
+    }
+    gesture = {
+      pointerId,
+      startX: clientX,
+      startY: clientY,
+      lastX: clientX,
+      lastY: clientY,
+      startedAt: Date.now(),
+      dragging: false,
+      pendingDx: 0,
+      pendingDy: 0,
+      lastScrollAt: 0,
+      point,
+    };
+    browserGestureActive = true;
+    screenStage.classList.add('touching');
+    showTouchMarker(point);
+    return true;
+  };
+  const gestureMove = (clientX, clientY) => {
+    if (!gesture) return;
+    const totalDx = clientX - gesture.startX;
+    const totalDy = clientY - gesture.startY;
+    const kind = touch.classifyGesture
+      ? touch.classifyGesture({ dx: totalDx, dy: totalDy, duration: Date.now() - gesture.startedAt })
+      : (Math.hypot(totalDx, totalDy) > 12 ? 'drag' : 'tap');
+    if (kind === 'drag') gesture.dragging = true;
+    if (!gesture.dragging) return;
+
+    const point = pointFromEvent(clientX, clientY) || gesture.point;
+    const scaleX = point.scaleX || gesture.point.scaleX || 1;
+    const scaleY = point.scaleY || gesture.point.scaleY || 1;
+    const moved = touch.scrollFromDrag
+      ? touch.scrollFromDrag({ dx: (clientX - gesture.lastX) * scaleX, dy: (clientY - gesture.lastY) * scaleY })
+      : { dx: Math.round(-(clientX - gesture.lastX) * scaleX), dy: Math.round(-(clientY - gesture.lastY) * scaleY) };
+    gesture.pendingDx += moved.dx;
+    gesture.pendingDy += moved.dy;
+    gesture.lastX = clientX;
+    gesture.lastY = clientY;
+    gesture.point = point;
+    showTouchMarker(point, true);
+    setTypeStatus('↕ Rolando a página…');
+
+    const now = Date.now();
+    if (now - gesture.lastScrollAt >= 110 && (Math.abs(gesture.pendingDx) >= 8 || Math.abs(gesture.pendingDy) >= 8)) {
+      queueScroll(gesture.pendingDx, gesture.pendingDy, point);
+      gesture.pendingDx = 0;
+      gesture.pendingDy = 0;
+      gesture.lastScrollAt = now;
+    }
+  };
+  const gestureEnd = async (clientX, clientY, cancelled = false) => {
+    if (!gesture) return;
+    const current = gesture;
+    gesture = null;
+    browserGestureActive = false;
+    screenStage.classList.remove('touching');
+    suppressNextClick = true;
+    setTimeout(() => { suppressNextClick = false; }, 500);
+
+    const totalDx = clientX - current.startX;
+    const totalDy = clientY - current.startY;
+    const kind = touch.classifyGesture
+      ? touch.classifyGesture({ dx: totalDx, dy: totalDy, duration: Date.now() - current.startedAt })
+      : (Math.hypot(totalDx, totalDy) > 12 ? 'drag' : 'tap');
+    const point = pointFromEvent(clientX, clientY) || current.point;
+    showTouchMarker(point, kind === 'drag' || current.dragging);
+    hideTouchMarkerSoon();
+
+    if (cancelled) {
+      setTimeout(refreshBrowserScreenshot, 80);
       return;
     }
-    await browserAct({ type: 'key', key: 'Enter' }, { manual: true });
+    if (kind === 'drag' || current.dragging) {
+      if (current.pendingDx || current.pendingDy) queueScroll(current.pendingDx, current.pendingDy, point);
+      setTypeStatus('↕ Página rolada. Toque para clicar ou arraste de novo.');
+      setTimeout(refreshBrowserScreenshot, 180);
+      return;
+    }
+    if (!point.inside) return;
+    setTypeStatus('👆 Clicando na página…');
+    const result = await browserAct(
+      { type: 'click', x: point.x, y: point.y },
+      { manual: true, quiet: true, refreshDelay: 80 },
+    );
+    const focused = result?.actionResult?.focused;
+    if (focused?.editable) {
+      remoteFocusedField = focused;
+      clearLocalType();
+      setTypeStatus('⌨ Campo selecionado! Digite aqui embaixo — vai direto para a página.');
+      typeBtn.classList.add('ready');
+      // Tenta abrir o teclado já; se o WebView não deixar, o botão verde abre.
+      setTimeout(() => typeInput.focus({ preventScroll: false }), 60);
+    } else {
+      remoteFocusedField = focused || { focused: false, editable: false };
+      typeBtn.classList.remove('ready');
+      setTypeStatus('👆 Clique enviado. Para digitar, toque num campo da página.');
+    }
+    renderBrowserCards();
+  };
+
+  screen.addEventListener('contextmenu', (e) => e.preventDefault());
+  screen.addEventListener('dragstart', (e) => e.preventDefault());
+  screen.addEventListener('load', () => {
+    if (screen.naturalWidth && screen.naturalHeight) {
+      screenStage.style.setProperty('--screen-ratio', String(screen.naturalWidth / screen.naturalHeight));
+    }
+  });
+  if (window.PointerEvent) {
+    screen.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (gestureStart(e.clientX, e.clientY, e.pointerId)) {
+        e.preventDefault();
+        try { screen.setPointerCapture(e.pointerId); } catch { /* WebView antigo */ }
+      }
+    });
+    screen.addEventListener('pointermove', (e) => {
+      if (!gesture || gesture.pointerId !== e.pointerId) return;
+      e.preventDefault();
+      gestureMove(e.clientX, e.clientY);
+    });
+    screen.addEventListener('pointerup', (e) => {
+      if (!gesture || gesture.pointerId !== e.pointerId) return;
+      e.preventDefault();
+      gestureEnd(e.clientX, e.clientY);
+    });
+    screen.addEventListener('pointercancel', (e) => {
+      if (!gesture || gesture.pointerId !== e.pointerId) return;
+      gestureEnd(e.clientX, e.clientY, true);
+    });
+  } else {
+    // Reserva para WebView sem Pointer Events.
+    screen.addEventListener('touchstart', (e) => {
+      const t = e.changedTouches[0];
+      if (t && gestureStart(t.clientX, t.clientY, t.identifier)) e.preventDefault();
+    }, { passive: false });
+    screen.addEventListener('touchmove', (e) => {
+      const t = [...e.changedTouches].find(item => item.identifier === gesture?.pointerId) || e.changedTouches[0];
+      if (!t || !gesture) return;
+      e.preventDefault();
+      gestureMove(t.clientX, t.clientY);
+    }, { passive: false });
+    const endTouch = (e, cancelled) => {
+      const t = [...e.changedTouches].find(item => item.identifier === gesture?.pointerId) || e.changedTouches[0];
+      if (!t || !gesture) return;
+      e.preventDefault();
+      gestureEnd(t.clientX, t.clientY, cancelled);
+    };
+    screen.addEventListener('touchend', (e) => endTouch(e, false), { passive: false });
+    screen.addEventListener('touchcancel', (e) => endTouch(e, true), { passive: false });
+  }
+  screen.addEventListener('click', (e) => {
+    // O gesto de toque já tratou; evita clique duplicado do navegador.
+    if (suppressNextClick) { e.preventDefault(); e.stopPropagation(); }
+  });
+
+  showType.onclick = () => {
+    const showing = typeInput.type === 'text';
+    typeInput.type = showing ? 'password' : 'text';
+    showType.textContent = showing ? 'Mostrar' : 'Esconder';
+    typeInput.focus();
+  };
+  typeBtn.onclick = focusTypeInput;
+  typeInput.addEventListener('focus', () => {
+    if (manualMode) {
+      setTypeStatus(remoteFocusedField?.editable
+        ? '⌨ Digitando na página… cada letra vai direto para o campo do site.'
+        : '⌨ Toque primeiro no campo da página; depois digite aqui.');
+    }
+  });
+  typeInput.addEventListener('compositionstart', () => { composing = true; });
+  typeInput.addEventListener('compositionend', () => {
+    composing = false;
+    syncTypeToPage();
+  });
+  typeInput.addEventListener('input', () => {
+    if (!composing) syncTypeToPage();
+  });
+  typeInput.addEventListener('keydown', async (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const result = await sendRemoteKey('Enter');
+      if (result) clearLocalType();
+    } else if (e.key === 'Backspace' && !typeInput.value) {
+      e.preventDefault();
+      await sendRemoteKey('Backspace');
+    } else if (['Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+      e.preventDefault();
+      await sendRemoteKey(e.key);
+    }
+  });
+  typeForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const result = await sendRemoteKey('Enter');
+    if (result) clearLocalType();
+  });
+  backspaceBtn.onclick = async () => {
+    if (!requireManualForType()) return;
+    if (typeInput.value) {
+      typeInput.value = Array.from(typeInput.value).slice(0, -1).join('');
+      await syncTypeToPage();
+    } else {
+      await sendRemoteKey('Backspace');
+    }
+    typeInput.focus();
+  };
+  enterBtn.onclick = async () => {
+    const result = await sendRemoteKey('Enter');
+    if (result) clearLocalType();
   };
   scrollUp.onclick = () => {
     if (!manualMode) { browserMessage = '🖐 Toque em “Assumir controle” para rolar a página.'; renderBrowserCards(); return; }
-    browserAct({ type: 'scroll', dy: -650 }, { manual: true });
+    browserAct({ type: 'scroll', dy: -650 }, { manual: true, quiet: true, refreshDelay: 120 });
   };
   scrollDownBtn.onclick = () => {
     if (!manualMode) { browserMessage = '🖐 Toque em “Assumir controle” para rolar a página.'; renderBrowserCards(); return; }
-    browserAct({ type: 'scroll', dy: 650 }, { manual: true });
+    browserAct({ type: 'scroll', dy: 650 }, { manual: true, quiet: true, refreshDelay: 120 });
   };
   instructForm.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -1646,12 +1999,15 @@ function renderBrowserCard(card) {
       ? browserStatus.url
       : (lastBrowserUrl || r.urlInput.value || '');
   }
+  r.screenStage.hidden = !active || !browserScreenshotUrl;
   r.screen.hidden = !active || !browserScreenshotUrl;
   if (browserScreenshotUrl && r.screen.src !== browserScreenshotUrl) r.screen.src = browserScreenshotUrl;
   r.screen.classList.toggle('manual', manualMode);
+  r.screenStage.classList.toggle('manual', manualMode);
+  r.gestureHint.hidden = !active || !manualMode;
   r.statusText.textContent = browserMessage || (active
     ? (manualMode
-      ? '🖐 Você está no controle. Toque na tela para clicar; digite sua senha você mesmo, direto no site.'
+      ? '🖐 Você está no controle: toque para clicar, arraste para rolar e toque num campo para digitar.'
       : '🤖 A IA está no controle. Você pode assumir quando quiser.')
     : 'Navegador desligado. Abra um endereço ou peça algo no chat.');
   r.statusText.className = 'result browser-live-status' + (browserFailed ? ' err' : '');
@@ -1662,12 +2018,14 @@ function renderBrowserCard(card) {
   r.stop.hidden = !active;
   for (const btn of [r.open, r.take, r.give, r.retry, r.stop]) btn.disabled = browserBusy;
   r.typeForm.hidden = !active;
+  r.typeStatus.hidden = !active;
+  r.typeBtn.classList.toggle('ready', Boolean(active && manualMode && remoteFocusedField?.editable));
   r.scrollRow.hidden = !active;
   r.instructDetails.hidden = !active;
   r.back.disabled = r.forward.disabled = r.reload.disabled = !active || browserBusy;
   r.hint.textContent = active
     ? (manualMode
-      ? 'Toque na imagem para clicar na página real. O campo “Digitar na página” fica oculto por padrão — bom para senha. Nunca mande senha no chat.'
+      ? 'Toque curto clica, arrastar rola a página. Ao tocar num campo, digite no campo abaixo: cada letra vai direto para o site e fica oculta por padrão — bom para senha. Nunca mande senha no chat.'
       : 'A tela atualiza sozinha. Para fazer login ou resolver captcha, toque em “Assumir controle”.')
     : 'Com o token gratuito do Browserless salvo em Ajustes, o Chrome real abre aqui e na conversa, na mesma sessão.';
   r.tabs.innerHTML = '';
