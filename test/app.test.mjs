@@ -138,11 +138,11 @@ async function chatPublic(payload) {
 
 /* ---------- Testes ---------- */
 
-test('health responde v0.3.3 com BYOK e acesso a sites', async () => {
+test('health responde v0.3.4 com BYOK e acesso a sites', async () => {
   const { status, body } = await apiPublic('/api/health');
   assert.equal(status, 200);
   assert.equal(body.ok, true);
-  assert.equal(body.version, '0.3.3');
+  assert.equal(body.version, '0.3.4');
   assert.equal(body.byok, true);
   assert.equal(body.web, true);
 });
@@ -764,9 +764,11 @@ test('busca que falha nas rotas tenta pelo navegador real e cita fontes', async 
     assert.match(text, /event: browser_session/);
     assert.match(text, /event: sources/);
     assert.match(text, /exemplo\.com\/pagina/);
-    assert.ok(fake.calls.gotos.some(u => u.startsWith('https://www.bing.com/search?q=')), 'não buscou pelo navegador real');
+    assert.ok(fake.calls.gotos.some(u => u.startsWith('https://www.mojeek.com/search?q=')), 'não buscou pelo navegador real');
+    assert.ok(!fake.calls.gotos.some(u => u.includes('google.com/search')), 'busca nunca pode começar pelo Google (captcha)');
+    assert.match(text, /último recurso/);
     const sent = JSON.stringify(lastGeminiBody);
-    assert.match(sent, /RESULTADOS DA PESQUISA NA WEB \(Bing pelo navegador real\)/);
+    assert.match(sent, /RESULTADOS DA PESQUISA NA WEB \(Mojeek pelo navegador real\)/);
   } finally {
     process.env.RAEL_SEARCH_ENDPOINT = previousEndpoint;
     nav.setPlaywrightForTests(null);
@@ -850,7 +852,7 @@ test('identidade inclui acesso a sites, pesquisa e login manual', () => {
 function fakePlaywright() {
   const calls = {
     endpoints: [], clicks: [], taps: [], fills: [], types: [], insertTexts: [], keys: [], wheels: [], wheelEvents: [], moves: [], gotos: [],
-    addedCookies: [], initScripts: [], contextsCreated: [],
+    addedCookies: [], initScripts: [], contextsCreated: [], screenshots: [], extraHeaders: [], cdp: [],
   };
   const state = {
     url: 'about:blank', title: '',
@@ -878,7 +880,7 @@ function fakePlaywright() {
         state.url = url;
         state.title = state.observation.title || 'Página fake';
       },
-      screenshot: async () => { assertOpen(); return Buffer.from([0xff, 0xd8, 0xff, 0xd9]); },
+      screenshot: async (opts = {}) => { assertOpen(); calls.screenshots.push(opts); return Buffer.from([0xff, 0xd8, 0xff, 0xd9]); },
       setViewportSize: async () => { assertOpen(); },
       waitForTimeout: async () => { assertOpen(); },
       bringToFront: async () => { assertOpen(); },
@@ -933,6 +935,14 @@ function fakePlaywright() {
         state.cookies = cookies.map(c => ({ ...c }));
       },
       addInitScript: async (fn, arg) => { assertOpen(); calls.initScripts.push(arg); },
+      setExtraHTTPHeaders: async (headers) => { assertOpen(); calls.extraHeaders.push(headers); },
+      newCDPSession: async () => {
+        assertOpen();
+        return {
+          send: async (method, params) => { calls.cdp.push({ method, params }); },
+          detach: async () => {},
+        };
+      },
     };
     return {
       contexts: () => [context],
@@ -1216,7 +1226,7 @@ test('interface tem cartão espelhado no chat e mesma sessão na aba Sites', asy
   const js = await (await fetch(base + '/app.js')).text();
   const css = await (await fetch(base + '/styles.css')).text();
   assert.match(html, /id="sitesBrowserCard"/);
-  assert.match(html, /RAEL\.AI 0\.3\.3/);
+  assert.match(html, /RAEL\.AI 0\.3\.4/);
   assert.match(html, /browser-touch\.js/);
   assert.match(js, /createBrowserCard\('chat'\)/);
   assert.match(js, /createBrowserCard\('sites'\)/);
@@ -1227,7 +1237,7 @@ test('interface tem cartão espelhado no chat e mesma sessão na aba Sites', asy
   assert.match(js, /Digitar na página/);
   assert.match(js, /▶ Abrir navegador real/);
   assert.match(js, /setInterval\(\(\) => \{\s*if \(browserId && browserMirrorVisible\(\) && !browserGestureActive\) refreshBrowserMirror\(\);/);
-  assert.match(js, /\}, 1200\);/);
+  assert.match(js, /\}, 800\);/);
   assert.match(css, /\.browser-live-card/);
   assert.match(css, /\.browser-live-screen\.manual/);
   assert.match(css, /touch-action: none/);
@@ -1328,4 +1338,89 @@ test('controle manual: clique, rolagem por arrasto e digitação com foco', asyn
     );
     assert.ok(!fake.calls.insertTexts.includes('senha-nao-pode-ir'));
   } finally { nav.setPlaywrightForTests(null); }
+});
+
+test('captcha congela o agente, mantém a sessão e o toque manual chega à página', async () => {
+  const fake = fakePlaywright();
+  fake.state.observation = {
+    title: 'Verificação', text: 'Selecione todos os semáforos. Verify you are human — captcha',
+    elements: [{ index: 0, tag: 'button', type: 'button', text: 'Verificar', href: '', password: false }],
+    hasPasswordField: false, loginDetected: false, captcha: true, verification: false,
+  };
+  nav.setPlaywrightForTests(fake);
+  try {
+    const started = await nav.startSession({ browserlessToken: 'token-fake', url: 'https://exemplo.com/busca' });
+    // Localização legítima aplicada na sessão (idioma/fuso brasileiros).
+    assert.ok(fake.calls.extraHeaders.some(h => /pt-BR/.test(h['Accept-Language'] || '')));
+    assert.ok(fake.calls.cdp.some(c => c.method === 'Emulation.setTimezoneOverride' && c.params.timezoneId === 'America/Sao_Paulo'));
+    assert.ok(fake.calls.cdp.some(c => c.method === 'Emulation.setLocaleOverride' && c.params.locale === 'pt-BR'));
+
+    let decideCalls = 0;
+    const events = [];
+    const result = await runBrowserAgent({
+      sessionId: started.id,
+      instruction: 'Abra https://exemplo.com/busca e procure fone',
+      decide: async () => { decideCalls += 1; return '{"action":"click","index":0}'; },
+      emit: (event, data) => events.push(`${event}:${data.text || ''}`),
+    });
+    assert.equal(result.needUser, true);
+    assert.equal(result.blocker, 'captcha');
+    assert.equal(decideCalls, 0, 'agente não pode decidir/agir durante o captcha');
+    assert.match(result.summary, /navegador fica num servidor, não no seu celular/);
+    assert.match(result.summary, /Selecione as imagens/);
+    const status = nav.status(started.id);
+    assert.equal(status.blocker, 'captcha');
+    assert.equal(status.agentFrozen, true);
+    assert.equal(status.mode, 'manual');
+
+    // Automação continua congelada; toque manual (Verificar) chega à página.
+    await assert.rejects(
+      () => nav.act(started.id, { type: 'click', x: 100, y: 100 }, false),
+      (error) => error.code === 'captcha_manual',
+    );
+    await nav.act(started.id, { type: 'click', x: 215, y: 700 }, true);
+    assert.deepEqual(fake.calls.taps.at(-1), { x: 215, y: 700 });
+
+    // Screenshot do captcha é mais nítido para selecionar as imagens.
+    await nav.screenshot(started.id);
+    assert.equal(fake.calls.screenshots.at(-1).quality, 88);
+
+    // Devolver pra IA descongela.
+    const back = nav.setMode(started.id, 'ai');
+    assert.equal(back.blocker, null);
+    assert.equal(back.agentFrozen, false);
+  } finally { nav.setPlaywrightForTests(null); }
+});
+
+test('sessão expira durante o captcha: restaura cookies/URL, mantém manual e avisa', async () => {
+  const fake = fakePlaywright();
+  fake.state.observation = {
+    title: 'Verificação', text: 'captcha — verify you are human',
+    elements: [], hasPasswordField: false, loginDetected: false, captcha: true, verification: false,
+  };
+  nav.setPlaywrightForTests(fake);
+  try {
+    const started = await nav.startSession({ browserlessToken: 'token-fake', url: 'https://www.instagram.com/' });
+    await nav.observe(started.id);
+    assert.equal(nav.status(started.id).blocker, 'captcha');
+
+    fake.closeCurrent(); // sessão gratuita expira no meio da verificação
+    const recovered = await nav.recoverSession(started.id, { browserlessToken: 'token-fake' });
+    assert.equal(recovered.mode, 'manual', 'continua no controle do Israel');
+    assert.equal(recovered.blocker, 'captcha');
+    assert.match(recovered.notice, /expirou durante a verificação/);
+    assert.match(recovered.notice, /pode pedir o captcha de novo/);
+    assert.ok(fake.calls.gotos.includes('https://www.instagram.com/'), 'voltou para a mesma página');
+    assert.ok(fake.calls.addedCookies.length >= 1, 'cookies restaurados');
+  } finally { nav.setPlaywrightForTests(null); }
+});
+
+test('interface do captcha: dica, atualizar tela sem recarregar e contagem', () => {
+  const app = fs.readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  assert.match(app, /browser-captcha-hint/);
+  assert.match(app, /Selecione as imagens e toque em “Verificar”/);
+  assert.match(app, /↻ Atualizar tela/);
+  assert.match(app, /refreshScreen\.onclick = \(\) => refreshBrowserScreenshot\(\)/);
+  assert.match(app, /captcha na tela — você resolve, eu espero/);
+  assert.match(app, /vai reiniciar já já/);
 });
