@@ -1,0 +1,22 @@
+# RAEL.AI no Render (plano gratuito, sem cartão).
+# O serviço gratuito dorme após ~15 min sem uso e o disco é efêmero:
+# provedores/conversas salvos em arquivo podem se perder em reinícios.
+# O navegador Playwright não roda bem em 512 MB; ele fica indisponível
+# neste plano e a interface avisa honestamente.
+services:
+  - type: web
+    name: rael-ai
+    runtime: node
+    plan: free
+    buildCommand: npm install --omit=dev --ignore-scripts
+    startCommand: node src/server.mjs
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: RAEL_DATA_DIR
+        value: /tmp/rael-data
+      - key: RAEL_MASTER_KEY
+        generateValue: true
+      - key: RAEL_ADMIN_TOKEN
+        generateValue: true
