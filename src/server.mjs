@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { DATA_DIR, loadDb, saveDb, uid, encryptSecret, publicProvider } from './store.mjs';
 import { PRESETS, testProvider, chatWithFallback, chatOnce, generateImage, validateByok, ProviderError } from './providers.mjs';
 import * as nav from './browser.mjs';
+import { BrowserError, friendlyBrowserError } from './browser.mjs';
 import { generateSite, generateAndroid } from './generators.mjs';
 import { zipDirectory } from './zip.mjs';
 import { detectBrowserTask, runBrowserAgent } from './agent.mjs';
@@ -14,7 +15,7 @@ import {
   createWebSession, getWebSession, endWebSession,
 } from './web.mjs';
 
-export const VERSION = '0.3.0';
+export const VERSION = '0.3.1';
 
 /** Exceção anti-SSRF só para testes locais (loopback) — nunca em produção. */
 const allowLocalWeb = () =>
@@ -38,6 +39,25 @@ function send(res, status, body, type = 'application/json; charset=utf-8') {
   res.end(data);
 }
 const fail = (res, status, message, code) => send(res, status, { error: message, ...(code ? { code } : {}) });
+/** Erro do navegador sempre em pt-BR simples, com caminho de recuperação. */
+function failBrowser(res, error, fallbackStatus = 502) {
+  const friendly = friendlyBrowserError(error);
+  const status = friendly.code === 'browser_session_missing' || friendly.code === 'browser_session_expired'
+    ? 404
+    : friendly.code === 'browserless_token_required' || friendly.code === 'browserless_token_invalid'
+      ? 401
+      : friendly.code === 'bad_url' || friendly.code === 'unknown_action' || friendly.code === 'tab_missing'
+        ? 400
+        : fallbackStatus;
+  return send(res, status, {
+    error: friendly.message,
+    code: friendly.code,
+    retryUrl: friendly.retryUrl || '',
+    sessionId: friendly.sessionId || '',
+    recovered: Boolean(friendly.recovered),
+    status: friendly.status || null,
+  });
+}
 
 async function readJson(req) {
   const chunks = []; let size = 0;
@@ -250,12 +270,19 @@ export function createServer() {
               const hasRemote = Boolean(b.browserlessToken) || Boolean(b.browserSessionId && nav.sessionInfo(b.browserSessionId));
               if (hasRemote) {
                 let browserSessionId = b.browserSessionId;
+                let browserStatus = null;
                 if (!browserSessionId || !nav.sessionInfo(browserSessionId)) {
                   emit('status', { text: 'Ligando o navegador real (Chrome no Browserless)…' });
                   const started = await nav.startSession({ browserlessToken: b.browserlessToken });
                   browserSessionId = started.id;
+                  browserStatus = started;
+                } else {
+                  // Sessão gratuita pode ter fechado entre uma mensagem e outra:
+                  // recupera antes de agir, sem mostrar erro técnico.
+                  browserStatus = await nav.ensureAlive(browserSessionId, { browserlessToken: b.browserlessToken });
                 }
-                emit('browser_session', { sessionId: browserSessionId });
+                // O cartão espelhado aparece na própria conversa já aqui.
+                emit('browser_session', { sessionId: browserSessionId, status: browserStatus });
                 const result = await runBrowserAgent({
                   sessionId: browserSessionId,
                   instruction: lastUserMsg.content,
@@ -269,7 +296,9 @@ export function createServer() {
                   text: result.summary, modelUsed: provider.model, fellBackFrom: null,
                   fallbackReason: null, attempts: [], failedModels: [],
                   sources: result.url ? [{ title: result.url, url: result.url }] : [],
-                  browserSessionId, needUser: Boolean(result.needUser),
+                  browserSessionId, needUser: Boolean(result.needUser), blocker: result.blocker || null,
+                  retryUrl: result.retryUrl || '',
+                  browserStatus: (() => { try { return nav.status(browserSessionId); } catch { return null; } })(),
                 });
                 return res.end();
               }
@@ -293,7 +322,17 @@ export function createServer() {
             });
             emit('done', { text: r.text, modelUsed: r.modelUsed, fellBackFrom: r.fellBackFrom, fallbackReason: r.fallbackReason, attempts: r.attempts, failedModels: r.failedModels || [], sources });
           } catch (e) {
-            if (e.name !== 'AbortError') emit('error', { text: e.message, code: e.code || 'error', failedModels: e.failedModels || [] });
+            if (e.name !== 'AbortError') {
+              const friendly = e instanceof BrowserError ? friendlyBrowserError(e) : null;
+              emit('error', {
+                text: friendly ? friendly.message : e.message,
+                code: friendly ? friendly.code : (e.code || 'error'),
+                failedModels: e.failedModels || [],
+                retryUrl: friendly?.retryUrl || '',
+                browserSessionId: friendly?.sessionId || b.browserSessionId || '',
+                browserStatus: friendly?.status || null,
+              });
+            }
           }
           return res.end();
         }
@@ -475,25 +514,41 @@ export function createServer() {
             return fail(res, 401, 'Para ligar o navegador real, cole seu token gratuito do Browserless em Ajustes → Navegador real. Sem ele, o modo leitor da aba Sites continua funcionando.', 'browserless_token_required');
           }
           try {
-            return send(res, 201, await nav.startSession({ browserlessToken: b.browserlessToken || '' }));
+            return send(res, 201, await nav.startSession({ browserlessToken: b.browserlessToken || '', url: b.url || '' }));
           } catch (e) {
-            return fail(res, 502, e.message, 'browser_start_failed');
+            return failBrowser(res, e);
           }
         }
-        const bm = route.match(/^\/api\/browser\/([\w-]+)\/(status|screenshot|goto|act|mode|pause|stop|text|observe|instruct)$/);
+        const bm = route.match(/^\/api\/browser\/([\w-]+)\/(status|screenshot|goto|act|mode|pause|stop|text|observe|instruct|recover)$/);
         if (bm) {
           const [, id, action] = bm;
           const info = nav.sessionInfo(id);
-          if (!info) return fail(res, 404, 'Sessão de navegador não encontrada ou já encerrada. Inicie o navegador de novo na aba Sites.');
+          if (!info) {
+            return send(res, 404, {
+              error: 'A sessão do navegador não está mais aberta. Toque em “Abrir navegador real” para começar de novo.',
+              code: 'browser_session_missing', sessionId: id, retryUrl: '',
+            });
+          }
           if (info.needsAdmin && !authorized(req)) {
             return fail(res, 401, 'Esta sessão local é da área avançada e precisa do token do servidor.', 'auth_required');
           }
           try {
-            if (action === 'status') return send(res, 200, nav.status(id));
-            if (action === 'screenshot') return send(res, 200, await nav.screenshot(id), 'image/jpeg');
+            const headerToken = String(req.headers['x-browserless-token'] || '');
+            if (action === 'status') return send(res, 200, await nav.ensureAlive(id, { browserlessToken: headerToken }));
+            if (action === 'screenshot') return send(res, 200, await nav.screenshot(id, { browserlessToken: headerToken }), 'image/jpeg');
             if (action === 'text') return send(res, 200, await nav.pageText(id));
             if (action === 'observe') return send(res, 200, await nav.observe(id));
             const b = req.method === 'POST' ? await readJson(req) : {};
+            const browserlessToken = b.browserlessToken || headerToken;
+            if (action === 'recover') {
+              return send(res, 200, await nav.recoverSession(id, { browserlessToken, url: b.url || '' }));
+            }
+            if (action === 'stop') return send(res, 200, await nav.stopSession(id));
+            // Se a sessão gratuita fechou, recupera antes do próximo comando
+            // (assim o toque/digitação do Israel não se perde nem duplica).
+            if (action !== 'mode' && action !== 'pause') {
+              await nav.ensureAlive(id, { browserlessToken });
+            }
             if (action === 'goto') return send(res, 200, await nav.goto(id, b.url, Boolean(b.manual)));
             if (action === 'act') {
               if (!b.manual && SENSITIVE.test(JSON.stringify(b.action || {})) && !b.confirmed)
@@ -502,7 +557,6 @@ export function createServer() {
             }
             if (action === 'mode') return send(res, 200, nav.setMode(id, b.mode === 'manual' ? 'manual' : 'ai'));
             if (action === 'pause') return send(res, 200, nav.setPaused(id, Boolean(b.paused)));
-            if (action === 'stop') return send(res, 200, await nav.stopSession(id));
             if (action === 'instruct') {
               const instruction = String(b.instruction || '').trim();
               if (!instruction) return fail(res, 400, 'Escreva uma instrução.');
@@ -512,10 +566,18 @@ export function createServer() {
                 decide: (prompt) => chatOnce(provider, prompt),
                 requestConfirmation: async () => Boolean(b.confirmed),
               });
-              return send(res, 200, { status: nav.status(id), summary: result.summary, needUser: Boolean(result.needUser), url: result.url });
+              return send(res, 200, {
+                status: (() => { try { return nav.status(id); } catch { return null; } })(),
+                summary: result.summary,
+                needUser: Boolean(result.needUser),
+                blocker: result.blocker || null,
+                url: result.url,
+                retryUrl: result.retryUrl || '',
+                code: result.code || '',
+              });
             }
           } catch (e) {
-            return fail(res, 502, e.message, 'browser_error');
+            return failBrowser(res, e);
           }
         }
 
@@ -611,7 +673,9 @@ export function createServer() {
       res.writeHead(200, { 'Content-Type': MIME[path.extname(full)] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' });
       return res.end(fs.readFileSync(full));
     } catch (e) {
-      return fail(res, 500, e.message || 'Erro interno.');
+      if (e instanceof BrowserError) return failBrowser(res, e);
+      console.error('[RAEL] erro interno:', String(e?.message || e).slice(0, 300));
+      return fail(res, 500, 'Algo deu errado no servidor. Tente de novo em instantes.');
     }
   });
 }

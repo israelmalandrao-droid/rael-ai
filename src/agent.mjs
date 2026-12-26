@@ -1,4 +1,5 @@
 import * as nav from './browser.mjs';
+import { friendlyBrowserError } from './browser.mjs';
 import { extractUrls } from './web.mjs';
 
 /**
@@ -55,7 +56,7 @@ function observationPrompt(instruction, observation, history) {
     '{"action":"back","reason":"…"}',
     '{"action":"done","summary":"resultado final em pt-BR, com os dados encontrados e a fonte (URL)"}',
     '{"action":"need_user","summary":"por que precisa do Israel (login, captcha, decisão)"}',
-    'Regras: nunca preencha senha; nunca contorne captcha/2FA/paywall; se a tarefa já foi cumprida ou a resposta está na página, use "done" com o resultado; não invente dados que não estão na página.',
+    'Regras: nunca preencha senha; nunca contorne captcha/2FA/paywall; só use "need_user" se a página observada mostrar de fato login/captcha/código — nunca invente uma tela de login; se a tarefa já foi cumprida ou a resposta está na página, use "done" com o resultado; não invente dados que não estão na página.',
   ].filter(Boolean).join('\n');
 }
 
@@ -76,6 +77,10 @@ const describe = (d, observation) => {
  * Roda o loop do agente.
  * decide(prompt) -> texto do modelo; emit(event,data) -> progresso no chat;
  * requestConfirmation(descricao) -> Promise<boolean> (ação sensível).
+ *
+ * Login/captcha/2FA só geram pedido de takeover quando foram detectados na
+ * página real observada. Se a sessão fechar, browser.mjs recupera primeiro;
+ * o modelo nunca inventa uma tela de login a partir de uma falha.
  */
 export async function runBrowserAgent({
   sessionId, instruction, decide, emit = () => {}, requestConfirmation = async () => false,
@@ -83,47 +88,99 @@ export async function runBrowserAgent({
 }) {
   const history = [];
   const urls = extractUrls(instruction);
+  const emitStatus = () => {
+    try { emit('browser_status', { sessionId, status: nav.status(sessionId) }); } catch { /* cartão tenta de novo no polling */ }
+  };
+  const failFriendly = (error, fallbackUrl = '') => {
+    const friendly = friendlyBrowserError(error);
+    const summary = friendly.message;
+    emit('browser_error', {
+      text: summary,
+      code: friendly.code,
+      sessionId,
+      retryUrl: friendly.retryUrl || fallbackUrl,
+      status: friendly.status || (() => { try { return nav.status(sessionId); } catch { return null; } })(),
+    });
+    return {
+      done: false,
+      needUser: false,
+      summary,
+      url: friendly.retryUrl || fallbackUrl,
+      retryUrl: friendly.retryUrl || fallbackUrl,
+      code: friendly.code,
+      steps: history,
+    };
+  };
+
   if (urls.length) {
     emit('status', { text: `Abrindo ${new URL(urls[0]).hostname} no navegador real…` });
-    await nav.goto(sessionId, urls[0]);
-    history.push(`abriu ${urls[0]}`);
+    try {
+      await nav.goto(sessionId, urls[0]);
+      history.push(`abriu ${urls[0]}`);
+      emitStatus();
+    } catch (e) {
+      if (e?.name === 'AbortError') throw e;
+      return failFriendly(e, urls[0]);
+    }
   }
+
   let lastUrl = '';
   for (let step = 0; step < maxSteps; step++) {
     if (signal?.aborted) throw Object.assign(new Error('Cancelado.'), { name: 'AbortError' });
-    const observation = await nav.observe(sessionId);
+
+    let observation;
+    try {
+      observation = await nav.observe(sessionId);
+    } catch (e) {
+      if (e?.name === 'AbortError') throw e;
+      return failFriendly(e, lastUrl);
+    }
     lastUrl = observation.url;
+    emitStatus();
+
     const blocker = nav.detectBlockers(observation);
     if (blocker) {
       nav.setMode(sessionId, 'manual');
       const summary = blocker === 'captcha'
-        ? 'Caí numa verificação anti-robô (captcha), que eu não consigo nem devo contornar. Assuma o controle na aba Sites, resolva a verificação você mesmo e depois me peça para continuar.'
-        : 'Caí numa tela de login. Por segurança, quem digita a senha é você: assuma o controle na aba Sites, faça login na página real e depois devolva o controle ou me peça para continuar. Nunca mande sua senha no chat.';
-      emit('need_user', { text: summary, url: observation.url });
+        ? 'Caí numa verificação anti-robô (captcha) na página real, e eu não consigo nem devo contornar. O navegador está espelhado aqui na conversa: você já está no controle — toque na tela, resolva a verificação e depois toque em “Devolver pra IA”.'
+        : blocker === 'verification'
+          ? 'A página real está pedindo um código de verificação. O navegador está espelhado aqui na conversa e você já está no controle: digite o código direto no site e depois toque em “Devolver pra IA”. Nunca mande o código no chat.'
+          : 'Caí numa tela de login de verdade. Por segurança, quem digita a senha é você: o navegador está espelhado aqui na conversa e você já está no controle. Toque no campo, faça login na página real e depois toque em “Devolver pra IA”. Nunca mande sua senha no chat.';
+      emit('need_user', { text: summary, url: observation.url, blocker, sessionId, status: nav.status(sessionId) });
       return { done: false, needUser: true, blocker, summary, url: observation.url, steps: history };
     }
-    const decision = parseDecision(await decide(observationPrompt(instruction, observation, history)));
+
+    let decision;
+    try {
+      decision = parseDecision(await decide(observationPrompt(instruction, observation, history)));
+    } catch (e) {
+      if (e?.name === 'AbortError') throw e;
+      throw e;
+    }
     if (!decision) {
       return {
         done: false, needUser: false, url: lastUrl, steps: history,
-        summary: 'Não consegui decidir o próximo passo no site. Me diga de outro jeito o que você quer que eu faça na página, ou assuma o controle na aba Sites.',
+        summary: 'Não consegui decidir o próximo passo no site. Me diga de outro jeito o que você quer que eu faça na página — o navegador continua espelhado aqui na conversa se você quiser assumir o controle.',
       };
     }
     if (decision.action === 'done') {
       return { done: true, summary: String(decision.summary || 'Pronto!'), url: lastUrl, steps: history };
     }
     if (decision.action === 'need_user') {
-      nav.setMode(sessionId, 'manual');
-      const summary = String(decision.summary || 'Preciso que você assuma o controle na aba Sites para continuar.');
-      emit('need_user', { text: summary, url: lastUrl });
-      return { done: false, needUser: true, summary, url: lastUrl, steps: history };
+      // Sem login/captcha/2FA detectado na página real, não afirmamos que há
+      // uma tela de login nem mandamos o Israel procurar botão nenhum.
+      return {
+        done: false, needUser: false, url: lastUrl, steps: history,
+        summary: 'Parei porque preciso de uma orientação sua para continuar neste site. Me diga o que você quer que eu faça agora — o navegador continua espelhado aqui na conversa, com o botão “Assumir controle” no cartão.',
+      };
     }
 
     const el = observation.elements.find(e => e.index === Number(decision.index));
     if (decision.action === 'fill' && el?.password) {
+      // Campo de senha observado no DOM: é login real, takeover no cartão.
       nav.setMode(sessionId, 'manual');
-      const summary = 'O próximo passo é digitar a senha, e isso é só com você: assuma o controle na aba Sites, faça login e devolva o controle.';
-      emit('need_user', { text: summary, url: lastUrl });
+      const summary = 'O próximo passo é digitar a senha, e isso é só com você. O navegador está espelhado aqui na conversa e você já está no controle: toque no campo de senha, faça login e depois toque em “Devolver pra IA”.';
+      emit('need_user', { text: summary, url: lastUrl, blocker: 'login', sessionId, status: nav.status(sessionId) });
       return { done: false, needUser: true, blocker: 'login', summary, url: lastUrl, steps: history };
     }
 
@@ -139,7 +196,7 @@ export async function runBrowserAgent({
       if (!approved) {
         return {
           done: false, needUser: false, url: lastUrl, steps: history,
-          summary: 'Parei antes da ação sensível porque você não confirmou. Nada foi comprado, pago ou enviado. Se quiser, assuma o controle na aba Sites e faça você mesmo.',
+          summary: 'Parei antes da ação sensível porque você não confirmou. Nada foi comprado, pago ou enviado. Se quiser, assuma o controle no cartão do navegador aqui na conversa e faça você mesmo.',
         };
       }
     }
@@ -154,17 +211,31 @@ export async function runBrowserAgent({
         case 'scroll': await nav.act(sessionId, { type: 'scroll', dy: 700 }); break;
         case 'back': await nav.act(sessionId, { type: 'back' }); break;
         default:
-          return { done: false, needUser: false, url: lastUrl, steps: history, summary: `Ação desconhecida do agente: ${decision.action}. Parei por segurança.` };
+          return { done: false, needUser: false, url: lastUrl, steps: history, summary: 'O agente tentou uma ação que eu não reconheço, então parei por segurança. O navegador continua espelhado aqui na conversa.' };
       }
     } catch (e) {
-      history.push(`falhou: ${description} (${e.message})`);
-      emit('status', { text: `Não deu: ${e.message} Tentando outro caminho…` });
+      if (e?.name === 'AbortError') throw e;
+      const friendly = friendlyBrowserError(e);
+      if (friendly.code === 'browser_session_recovered') {
+        // Sessão reiniciou e já voltou para a página. Não repete a ação às
+        // cegas: volta ao topo do loop e observa a página real de novo.
+        history.push('sessão gratuita reiniciou e voltou para a página');
+        emit('status', { text: 'A sessão gratuita reiniciou, já voltei pra página. Continuando…' });
+        emitStatus();
+        continue;
+      }
+      if (friendly.code === 'browser_session_recovery_failed' || friendly.code === 'browser_session_closed' || friendly.code === 'browser_session_expired') {
+        return failFriendly(friendly, lastUrl);
+      }
+      history.push(`não deu: ${description}`);
+      emit('status', { text: `${friendly.message} Tentando outro caminho…` });
       continue;
     }
     history.push(description.replace(/…$/, ''));
+    emitStatus();
   }
   return {
     done: false, needUser: false, url: lastUrl, steps: history,
-    summary: `Fiz ${history.length} passos no site e parei no limite de segurança. Última página: ${lastUrl}. Me diga como continuar ou assuma o controle na aba Sites.`,
+    summary: `Fiz ${history.length} passos no site e parei no limite de segurança. Última página: ${lastUrl}. Me diga como continuar ou assuma o controle no cartão do navegador aqui na conversa.`,
   };
 }

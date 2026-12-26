@@ -1,14 +1,17 @@
 import { randomBytes } from 'node:crypto';
 
 /**
- * Navegador real da RAEL.AI (v0.3):
+ * Navegador real da RAEL.AI:
  *  - REMOTO (principal): Chrome de verdade no Browserless, conectado via
- *    Playwright `chromium.connectOverCDP('wss://production-sfo.browserless.io?token=…')`
- *    (formato da documentação oficial do Browserless). O token é do Israel,
- *    fica só no aparelho dele e chega ao servidor só para abrir a sessão —
- *    nunca é gravado nem aparece em log/resposta.
+ *    Playwright `chromium.connectOverCDP('wss://production-sfo.browserless.io?token=…')`.
  *  - LOCAL (avançado): Chromium no próprio servidor, só com token de admin.
- * Sem Playwright instalado, toda chamada falha com instrução clara.
+ *
+ * Sessões gratuitas do Browserless são curtas (~2 min) e fecham sozinhas.
+ * Por isso a sessão lógica guarda, SOMENTE na memória deste processo:
+ * URL atual, cookies/storageState e o necessário para reconectar. Nada disso
+ * vai para disco, log ou resposta da API. Se a página/contexto fechar, a
+ * RAEL.AI abre outra sessão, restaura os cookies, volta para a URL e avisa
+ * em pt-BR — nunca mostra o erro técnico cru do Playwright.
  */
 let playwright = null;
 let playwrightForTests = null;
@@ -19,64 +22,156 @@ async function load() {
   catch { /* tenta o pacote completo */ }
   try { playwright = await import('playwright'); return playwright; }
   catch {
-    throw new Error('Playwright não instalado neste servidor. Rode: npm install playwright-core. Para o navegador real gratuito, cole seu token do Browserless em Ajustes.');
+    throw new BrowserError(
+      'O navegador real não está disponível neste servidor agora. O modo leitor da aba Sites continua funcionando.',
+      { code: 'browser_unavailable' },
+    );
   }
 }
 /** Só para testes: injeta um Playwright fake (sem token real, sem rede). */
 export function setPlaywrightForTests(fake) { playwrightForTests = fake; }
 
 export const BROWSERLESS_DEFAULT_ENDPOINT = 'wss://production-sfo.browserless.io';
-export const VIEWPORT = { width: 1280, height: 800 };
+export const VIEWPORT = { width: 430, height: 932 }; // celular: tela legível e tocável no espelhamento
+const SESSION_TTL_MS = 30 * 60 * 1000;
+const REMOTE_SESSION_MS = 110 * 1000;
+const RECOVERED_NOTICE = 'A sessão gratuita reiniciou, já voltei pra página.';
 
 const sessions = new Map();
 const BLOCKED = /^(file|javascript|data|chrome|about|view-source):/i;
 
+export class BrowserError extends Error {
+  constructor(message, { code = 'browser_error', retryUrl = '', sessionId = '', recovered = false, status = null } = {}) {
+    super(message);
+    this.name = 'BrowserError';
+    this.code = code;
+    this.retryUrl = retryUrl;
+    this.sessionId = sessionId;
+    this.recovered = recovered;
+    this.status = status;
+  }
+}
+
 export function assertSafeUrl(url) {
   let u;
-  try { u = new URL(url); } catch { throw new Error('URL inválida.'); }
-  if (BLOCKED.test(url) || !['http:', 'https:'].includes(u.protocol)) throw new Error('Esquema de URL bloqueado por segurança. Use http(s).');
+  try { u = new URL(url); } catch { throw new BrowserError('Esse endereço não parece válido. Confira e tente de novo.', { code: 'bad_url' }); }
+  if (BLOCKED.test(url) || !['http:', 'https:'].includes(u.protocol)) {
+    throw new BrowserError('Por segurança, só abro endereços http(s).', { code: 'bad_url' });
+  }
   return u.href;
+}
+
+/** A sessão física fechou (limite do plano gratuito, queda de conexão etc.)? */
+export function isClosedError(error) {
+  const text = String(error?.message || error || '');
+  return /target (page|context|browser).*closed|page.*closed|context.*closed|browser.*closed|session.*closed|connection.*closed|websocket.*closed|target closed|browser has been closed|page has been closed|context has been closed|protocol error.*closed|cdp.*closed|transport.*closed/i.test(text);
+}
+
+/**
+ * Traduz qualquer erro do navegador para pt-BR simples. O detalhe técnico
+ * fica só no log do servidor (sem token, sem senha, sem URL completa).
+ */
+export function friendlyBrowserError(error, session = null) {
+  if (error instanceof BrowserError) return error;
+  const raw = String(error?.message || error || '');
+  const retryUrl = session?.lastUrl || '';
+  const sessionId = session?.id || '';
+  if (isClosedError(error)) {
+    return new BrowserError(
+      'A sessão gratuita do navegador fechou. Toque em “Tentar de novo” que eu reabro na mesma página.',
+      { code: 'browser_session_closed', retryUrl, sessionId },
+    );
+  }
+  if (/timeout|timed out|exceeded/i.test(raw)) {
+    return new BrowserError(
+      'O site demorou demais para responder. Confira sua internet ou toque em “Tentar de novo”.',
+      { code: 'browser_timeout', retryUrl, sessionId },
+    );
+  }
+  if (/net::|err_|dns|name_not_resolved|connection_refused|connection_reset|ssl|certificate/i.test(raw)) {
+    return new BrowserError(
+      'Não consegui abrir esse site agora. Confira o endereço e sua internet, depois tente de novo.',
+      { code: 'browser_navigation_failed', retryUrl, sessionId },
+    );
+  }
+  if (/401|403|unauthorized|forbidden|invalid token|token.*invalid/i.test(raw)) {
+    return new BrowserError(
+      'O Browserless recusou seu token. Confira se copiou o token inteiro da conta gratuita e tente de novo.',
+      { code: 'browserless_token_invalid', retryUrl, sessionId },
+    );
+  }
+  if (/quota|limit|too many|429|concurrent/i.test(raw)) {
+    return new BrowserError(
+      'A cota gratuita do navegador pode ter acabado ou já existe uma sessão aberta. Espere um pouco e tente de novo.',
+      { code: 'browser_quota', retryUrl, sessionId },
+    );
+  }
+  return new BrowserError(
+    'Algo deu errado no navegador real. Toque em “Tentar de novo” — se continuar, encerre a sessão e abra de novo.',
+    { code: 'browser_error', retryUrl, sessionId },
+  );
+}
+
+function logServer(event, session, error = null) {
+  const host = (() => {
+    try { return session?.lastUrl ? new URL(session.lastUrl).hostname : ''; } catch { return ''; }
+  })();
+  const detail = error ? String(error?.message || error).slice(0, 240) : '';
+  console.warn(`[RAEL navegador] ${event}${host ? ` host=${host}` : ''}${detail ? ` detalhe=${detail}` : ''}`);
 }
 
 function get(id) {
   const s = sessions.get(id);
-  if (!s) throw new Error('Sessão de navegador não encontrada ou já encerrada. Inicie o navegador de novo na aba Sites.');
-  if (Date.now() - s.createdAt > 15 * 60 * 1000) {
+  if (!s) {
+    throw new BrowserError(
+      'A sessão do navegador não está mais aberta. Toque em “Abrir navegador real” para começar de novo.',
+      { code: 'browser_session_missing', sessionId: id },
+    );
+  }
+  if (Date.now() > s.expiresAt) {
+    const retryUrl = s.lastUrl || '';
     sessions.delete(id);
-    s.browser.close().catch(() => {});
-    throw new Error('A sessão do navegador expirou (sessões gratuitas são curtas). Inicie de novo na aba Sites.');
+    s.browser?.close?.().catch(() => {});
+    throw new BrowserError(
+      'A sessão do navegador expirou por segurança. Toque em “Tentar de novo” que eu reabro na mesma página.',
+      { code: 'browser_session_expired', retryUrl, sessionId: id },
+    );
   }
   return s;
 }
+
 export function sessionInfo(id) {
   const s = sessions.get(id);
-  return s ? { remote: s.remote, needsAdmin: s.needsAdmin } : null;
+  if (!s || Date.now() > s.expiresAt) return null;
+  return { remote: s.remote, needsAdmin: s.needsAdmin, state: s.state, url: s.lastUrl || '' };
 }
+
 function log(s, action, detail = '') {
   // Nunca registra texto digitado (pode ser senha no modo manual).
   const safe = /digitar|type|preencher|fill/i.test(action) ? '' : String(detail).slice(0, 300);
   s.history.push({ at: new Date().toISOString(), action, detail: safe });
   if (s.history.length > 200) s.history.shift();
 }
+
 function guard(s, manual) {
-  if (s.paused && !manual) throw new Error('Automação pausada. Retome ou assuma o controle manual.');
-  if (s.mode === 'manual' && !manual) throw new Error('Modo manual ativo: a IA não executa ações até você devolver o controle.');
-  if (s.mode === 'ai' && manual) throw new Error('Assuma o controle antes de enviar comandos manuais.');
+  if (s.paused && !manual) throw new BrowserError('A automação está pausada. Retome ou assuma o controle no cartão do navegador.', { code: 'browser_paused', sessionId: s.id, retryUrl: s.lastUrl });
+  if (s.mode === 'manual' && !manual) throw new BrowserError('Você está no controle manual. Toque em “Devolver pra IA” para eu continuar.', { code: 'manual_mode', sessionId: s.id, retryUrl: s.lastUrl });
+  if (s.mode === 'ai' && manual) throw new BrowserError('Toque em “Assumir controle” no cartão do navegador antes de clicar ou digitar na página.', { code: 'ai_mode', sessionId: s.id, retryUrl: s.lastUrl });
 }
 
 function browserlessEndpoint(token, endpoint) {
   const base = String(endpoint || process.env.RAEL_BROWSERLESS_ENDPOINT || BROWSERLESS_DEFAULT_ENDPOINT).trim();
   let url;
-  try { url = new URL(base); } catch { throw new Error('Endpoint do navegador remoto inválido.'); }
+  try { url = new URL(base); } catch { throw new BrowserError('O endereço do navegador remoto está inválido.', { code: 'browser_endpoint_invalid' }); }
   const testOverride = process.env.NODE_ENV !== 'production' && process.env.RAEL_BROWSERLESS_ENDPOINT;
   if (url.protocol !== 'wss:' && !(testOverride && url.protocol === 'ws:')) {
-    throw new Error('O endpoint do navegador remoto precisa ser wss:// (seguro).');
+    throw new BrowserError('Por segurança, o navegador remoto só conecta por conexão protegida.', { code: 'browser_endpoint_invalid' });
   }
   if (!testOverride && !/(^|\.)browserless\.io$/i.test(url.hostname)) {
-    throw new Error('Por segurança, o navegador remoto só conecta no Browserless (browserless.io).');
+    throw new BrowserError('Por segurança, o navegador remoto só conecta no Browserless.', { code: 'browser_endpoint_invalid' });
   }
   url.searchParams.set('token', token);
-  if (!url.searchParams.has('timeout')) url.searchParams.set('timeout', '110000');
+  if (!url.searchParams.has('timeout')) url.searchParams.set('timeout', String(REMOTE_SESSION_MS));
   return url.toString();
 }
 
@@ -101,91 +196,353 @@ async function launchLocal(pw) {
   }
 }
 
-/**
- * Inicia sessão. Com `browserlessToken`: Chrome real remoto (sem token de
- * admin; o token do Browserless não é guardado). Sem token: Chromium local
- * (o servidor só permite com RAEL_ADMIN_TOKEN).
- */
-export async function startSession({ browserlessToken = '', endpoint = '' } = {}) {
+async function connectBrowser(s) {
   const pw = await load();
-  const token = String(browserlessToken || '').trim();
-  let browser;
-  let remote = false;
-  if (token) {
-    remote = true;
-    try {
-      browser = await pw.chromium.connectOverCDP(browserlessEndpoint(token, endpoint));
-    } catch (e) {
-      const msg = String(e.message || e).replaceAll(token, '•••');
-      throw new Error(
-        /401|403|unauthorized|forbidden|token/i.test(msg)
-          ? 'O Browserless recusou seu token. Confira se copiou o token inteiro da conta gratuita e tente de novo.'
-          : `Não consegui ligar o navegador real no Browserless (${msg.slice(0, 200)}). A cota gratuita pode ter acabado ou a sessão anterior ainda está aberta — espere um pouco e tente de novo.`,
+  if (s.remote) {
+    const token = s.reconnect?.token || '';
+    if (!token) {
+      throw new BrowserError(
+        'Falta o token gratuito do Browserless para reabrir o navegador. Cole o token em Ajustes → Navegador real.',
+        { code: 'browserless_token_required', sessionId: s.id, retryUrl: s.lastUrl },
       );
     }
-  } else {
-    browser = await launchLocal(pw);
+    try {
+      return await pw.chromium.connectOverCDP(browserlessEndpoint(token, s.reconnect.endpoint));
+    } catch (e) {
+      const safe = new Error(String(e?.message || e).replaceAll(token, '•••'));
+      logServer('falha ao conectar no Browserless', s, safe);
+      throw friendlyBrowserError(safe, s);
+    }
   }
-  // No Browserless o navegador já abre com um contexto padrão.
+  try {
+    return await launchLocal(pw);
+  } catch (e) {
+    logServer('falha ao abrir Chromium local', s, e);
+    throw friendlyBrowserError(e, s);
+  }
+}
+
+async function applyStorageState(context, state) {
+  if (!state) return;
+  const cookies = Array.isArray(state.cookies) ? state.cookies : [];
+  if (cookies.length && typeof context.addCookies === 'function') {
+    await context.addCookies(cookies).catch(() => {});
+  }
+  const origins = Array.isArray(state.origins) ? state.origins : [];
+  if (origins.length && typeof context.addInitScript === 'function') {
+    // Restaura localStorage somente na origem certa. O conteúdo fica apenas
+    // na memória da sessão e nunca é registrado em log.
+    await context.addInitScript((savedOrigins) => {
+      try {
+        const saved = savedOrigins.find((o) => o.origin === window.location.origin);
+        for (const item of saved?.localStorage || []) window.localStorage.setItem(item.name, item.value);
+      } catch { /* origem sem permissão de storage */ }
+    }, origins).catch(() => {});
+  }
+}
+
+async function prepareContext(browser, storageState = null) {
   let context = browser.contexts?.()[0];
   if (!context) {
     const proxy = process.env.RAEL_BROWSER_PROXY || process.env.HTTPS_PROXY || process.env.https_proxy;
     context = await browser.newContext({
-      viewport: VIEWPORT, locale: 'pt-BR',
+      viewport: VIEWPORT,
+      locale: 'pt-BR',
+      ...(storageState ? { storageState } : {}),
       ...(proxy ? { proxy: { server: proxy, bypass: '127.0.0.1,localhost' } } : {}),
     });
+  } else if (storageState) {
+    await applyStorageState(context, storageState);
   }
   let page = context.pages?.()[0];
   if (!page) page = await context.newPage();
   await page.setViewportSize?.(VIEWPORT).catch(() => {});
-  const id = randomBytes(18).toString('base64url');
-  const s = {
-    id, browser, context, page, remote, needsAdmin: !remote,
-    mode: 'ai', paused: false, history: [], createdAt: Date.now(), _title: '',
+  return { context, page };
+}
+
+function safePageUrl(s) {
+  try { return s.page?.url?.() || s.lastUrl || ''; } catch { return s.lastUrl || ''; }
+}
+
+function rememberPage(s) {
+  const url = safePageUrl(s);
+  if (url && url !== 'about:blank') s.lastUrl = url;
+  s.lastActivityAt = Date.now();
+}
+
+/** Guarda URL + cookies/storageState só em memória, para recuperar a sessão. */
+async function snapshot(s, { force = false } = {}) {
+  rememberPage(s);
+  if (!force && Date.now() - (s.lastSnapshotAt || 0) < 8000) return;
+  try {
+    if (typeof s.context?.storageState === 'function') {
+      const state = await Promise.race([
+        s.context.storageState(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('snapshot timeout')), 2500)),
+      ]);
+      if (state && (Array.isArray(state.cookies) || Array.isArray(state.origins))) {
+        s.storageState = state;
+      }
+    } else if (typeof s.context?.cookies === 'function') {
+      const cookies = await s.context.cookies();
+      s.storageState = { cookies: Array.isArray(cookies) ? cookies : [], origins: s.storageState?.origins || [] };
+    }
+    s.lastSnapshotAt = Date.now();
+  } catch {
+    // Se já fechou, vale o último snapshot guardado.
+  }
+}
+
+function publicStatus(s) {
+  const now = Date.now();
+  const remoteExpiresAt = s.remote ? s.connectedAt + REMOTE_SESSION_MS : null;
+  let tabs = [];
+  try {
+    tabs = s.context.pages().map((p, i) => {
+      let url = '';
+      try { url = p.url(); } catch { /* página fechada */ }
+      return { index: i, url, active: p === s.page };
+    });
+  } catch {
+    tabs = s.lastUrl ? [{ index: 0, url: s.lastUrl, active: true }] : [];
+  }
+  return {
+    id: s.id,
+    mode: s.mode,
+    paused: s.paused,
+    remote: s.remote,
+    state: s.state,
+    url: safePageUrl(s) || s.lastUrl || '',
+    title: s._title || '',
+    tabs,
+    history: s.history.slice(-50),
+    viewport: VIEWPORT,
+    notice: s.notice || '',
+    noticeAt: s.noticeAt || null,
+    recoveryCount: s.recoveryCount || 0,
+    connectedAt: s.connectedAt,
+    remoteExpiresAt,
+    secondsRemaining: remoteExpiresAt ? Math.max(0, Math.ceil((remoteExpiresAt - now) / 1000)) : null,
+    expiresAt: s.expiresAt,
+    retryUrl: s.lastUrl || '',
   };
-  sessions.set(id, s);
-  log(s, remote ? 'navegador real ligado (Browserless)' : 'sessão local iniciada');
-  return status(id);
 }
 
 export function status(id) {
+  return publicStatus(get(id));
+}
+
+/**
+ * Recupera uma sessão cuja página/contexto/browser fechou: reconecta,
+ * restaura cookies/storageState, volta para a última URL e mantém o mesmo
+ * id/modo, para o cartão do chat e a aba Sites continuarem na mesma sessão.
+ */
+export async function recoverSession(id, { browserlessToken = '', url = '', reason = 'closed' } = {}) {
   const s = get(id);
-  return {
-    id, mode: s.mode, paused: s.paused, remote: s.remote,
-    url: s.page.url(), title: s._title || '',
-    tabs: s.context.pages().map((p, i) => ({ index: i, url: p.url(), active: p === s.page })),
-    history: s.history.slice(-50),
-    viewport: VIEWPORT,
+  if (browserlessToken) {
+    s.remote = true;
+    s.needsAdmin = false;
+    s.reconnect = { ...(s.reconnect || {}), token: String(browserlessToken).trim() };
+  }
+  if (url) s.lastUrl = assertSafeUrl(url);
+  if (s.recovering) return s.recovering;
+
+  s.recovering = (async () => {
+    await snapshot(s, { force: true }).catch(() => {});
+    const oldBrowser = s.browser;
+    s.state = 'recovering';
+    try {
+      const browser = await connectBrowser(s);
+      const { context, page } = await prepareContext(browser, s.storageState);
+      s.browser = browser;
+      s.context = context;
+      s.page = page;
+      s.connectedAt = Date.now();
+      if (s.lastUrl) {
+        await page.goto(s.lastUrl, { waitUntil: 'domcontentloaded', timeout: 45000 });
+        s._title = await page.title().catch(() => s._title || '');
+      }
+      s.state = 'active';
+      s.recoveryCount = (s.recoveryCount || 0) + 1;
+      s.notice = RECOVERED_NOTICE;
+      s.noticeAt = Date.now();
+      rememberPage(s);
+      await snapshot(s, { force: true });
+      log(s, 'sessão recuperada', reason);
+      logServer('sessão recuperada', s);
+      oldBrowser?.close?.().catch(() => {});
+      return publicStatus(s);
+    } catch (e) {
+      s.state = 'failed';
+      const friendly = e instanceof BrowserError && e.code === 'browserless_token_required'
+        ? e
+        : new BrowserError(
+          'A sessão gratuita fechou e não consegui reabrir agora. Toque em “Tentar de novo” que eu volto para a mesma página.',
+          { code: 'browser_session_recovery_failed', retryUrl: s.lastUrl || '', sessionId: s.id, status: publicStatus(s) },
+        );
+      s.notice = friendly.message;
+      s.noticeAt = Date.now();
+      logServer('recuperação da sessão falhou', s, e);
+      throw friendly;
+    } finally {
+      s.recovering = null;
+    }
+  })();
+  return s.recovering;
+}
+
+async function ensureAliveSession(s, { browserlessToken = '' } = {}) {
+  if (browserlessToken && s.remote) {
+    s.reconnect = { ...(s.reconnect || {}), token: String(browserlessToken).trim() };
+  }
+  let closed = s.state === 'failed';
+  try {
+    if (typeof s.page?.isClosed === 'function' && s.page.isClosed()) closed = true;
+    if (typeof s.browser?.isConnected === 'function' && !s.browser.isConnected()) closed = true;
+  } catch { closed = true; }
+  if (closed) return recoverSession(s.id, { browserlessToken });
+  return publicStatus(s);
+}
+
+export async function ensureAlive(id, opts = {}) {
+  return ensureAliveSession(get(id), opts);
+}
+
+/**
+ * Executa uma operação; se a sessão tiver fechado, recupera e (quando é
+ * seguro repetir) tenta uma vez. Cliques/digitação não são repetidos para
+ * não duplicar envio/compra: nesse caso recupera e avisa para tocar de novo.
+ */
+async function withRecovery(s, operation, { retry = true, actionLabel = 'ação' } = {}) {
+  try {
+    const result = await operation();
+    rememberPage(s);
+    return result;
+  } catch (e) {
+    if (!isClosedError(e)) {
+      logServer(`erro em ${actionLabel}`, s, e);
+      throw friendlyBrowserError(e, s);
+    }
+    logServer(`sessão fechou durante ${actionLabel}; recuperando`, s, e);
+    const recoveredStatus = await recoverSession(s.id);
+    if (!retry) {
+      throw new BrowserError(
+        `${RECOVERED_NOTICE} Não repeti o último toque/digitação para não duplicar nada — pode tocar de novo.`,
+        {
+          code: 'browser_session_recovered',
+          retryUrl: s.lastUrl || '',
+          sessionId: s.id,
+          recovered: true,
+          status: recoveredStatus,
+        },
+      );
+    }
+    try {
+      const result = await operation();
+      rememberPage(s);
+      return result;
+    } catch (retryError) {
+      logServer(`erro após recuperar em ${actionLabel}`, s, retryError);
+      throw friendlyBrowserError(retryError, s);
+    }
+  }
+}
+
+/**
+ * Inicia sessão. Com `browserlessToken`: Chrome real remoto. O token fica
+ * somente na memória enquanto a sessão lógica estiver ativa, para permitir
+ * reconexão automática; nunca vai para disco/log/resposta. Sem token:
+ * Chromium local (o servidor só permite com RAEL_ADMIN_TOKEN).
+ */
+export async function startSession({ browserlessToken = '', endpoint = '', url = '' } = {}) {
+  const token = String(browserlessToken || '').trim();
+  const now = Date.now();
+  const s = {
+    id: randomBytes(18).toString('base64url'),
+    browser: null,
+    context: null,
+    page: null,
+    remote: Boolean(token),
+    needsAdmin: !token,
+    mode: 'ai',
+    paused: false,
+    history: [],
+    createdAt: now,
+    connectedAt: now,
+    expiresAt: now + SESSION_TTL_MS,
+    lastActivityAt: now,
+    lastSnapshotAt: 0,
+    lastUrl: url ? assertSafeUrl(url) : '',
+    storageState: null,
+    state: 'starting',
+    notice: '',
+    noticeAt: null,
+    recoveryCount: 0,
+    recovering: null,
+    reconnect: token ? { token, endpoint: String(endpoint || '') } : null,
+    _title: '',
   };
+  try {
+    s.browser = await connectBrowser(s);
+    const prepared = await prepareContext(s.browser);
+    s.context = prepared.context;
+    s.page = prepared.page;
+    s.connectedAt = Date.now();
+    s.state = 'active';
+    sessions.set(s.id, s);
+    log(s, s.remote ? 'navegador real ligado (Browserless)' : 'sessão local iniciada');
+    if (s.lastUrl) await goto(s.id, s.lastUrl);
+    await snapshot(s, { force: true });
+    return publicStatus(s);
+  } catch (e) {
+    sessions.delete(s.id);
+    s.browser?.close?.().catch(() => {});
+    throw friendlyBrowserError(e, s);
+  }
 }
 
 export async function goto(id, url, manual = false) {
-  const s = get(id); guard(s, manual);
+  const s = get(id);
+  guard(s, manual);
   const safe = assertSafeUrl(url);
-  await s.page.goto(safe, { waitUntil: 'domcontentloaded', timeout: 45000 });
-  s._title = await s.page.title().catch(() => '');
+  s.lastUrl = safe;
+  await withRecovery(s, async () => {
+    await s.page.goto(safe, { waitUntil: 'domcontentloaded', timeout: 45000 });
+    s._title = await s.page.title().catch(() => '');
+  }, { retry: true, actionLabel: 'abrir página' });
   log(s, manual ? 'manual: navegar' : 'navegar', safe);
-  return status(id);
+  await snapshot(s, { force: true });
+  return publicStatus(s);
 }
 
-export async function screenshot(id) {
+export async function screenshot(id, { browserlessToken = '' } = {}) {
   const s = get(id);
-  return s.page.screenshot({ type: 'jpeg', quality: 65 });
+  if (browserlessToken && s.remote) s.reconnect = { ...(s.reconnect || {}), token: String(browserlessToken).trim() };
+  const shot = await withRecovery(
+    s,
+    () => s.page.screenshot({ type: 'jpeg', quality: 65 }),
+    { retry: true, actionLabel: 'espelhar tela' },
+  );
+  await snapshot(s);
+  return shot;
 }
 
 export async function pageText(id) {
   const s = get(id);
-  const text = await s.page.evaluate(() => document.body?.innerText?.slice(0, 8000) || '');
-  return { url: s.page.url(), title: await s.page.title().catch(() => ''), text };
+  return withRecovery(s, async () => {
+    const text = await s.page.evaluate(() => document.body?.innerText?.slice(0, 8000) || '');
+    return { url: safePageUrl(s), title: await s.page.title().catch(() => ''), text };
+  }, { retry: true, actionLabel: 'ler página' });
 }
 
 /**
  * Observação para o agente: texto visível + elementos clicáveis/preenchíveis
- * numerados. Campos de senha são marcados e o agente nunca os preenche.
+ * numerados + detecção real de login/captcha/2FA no DOM/URL. Campos de
+ * senha são marcados e o agente nunca os preenche.
  */
 export async function observe(id) {
   const s = get(id);
-  const data = await s.page.evaluate(() => {
+  const data = await withRecovery(s, () => s.page.evaluate(() => {
     const visible = (el) => {
       const r = el.getBoundingClientRect();
       const style = getComputedStyle(el);
@@ -210,90 +567,145 @@ export async function observe(id) {
         password: type === 'password',
       };
     });
+    const bodyText = document.body?.innerText || '';
+    const url = window.location.href;
+    const hasPasswordField = elements.some(e => e.password);
+    const loginUrl = /\/(login|signin|sign-in|entrar|accounts\/login|auth)(\/|\?|#|$)/i.test(url)
+      || /accounts\.google\.com/i.test(url);
+    const hasUserField = elements.some(e => ['email', 'text', 'tel'].includes(e.type)
+      && /e-?mail|usu[aá]rio|username|login|telefone|phone/i.test(e.text));
+    const hasLoginButton = elements.some(e => /^(entrar|login|sign in|log in|acessar)$/i.test(e.text.trim()));
+    const loginText = /faça login|fazer login|entre na sua conta|sign in to|log in to/i.test(bodyText);
+    const captcha = /captcha|verify you are human|verifique que você é humano|are you a robot/i.test(bodyText)
+      || Boolean(document.querySelector('iframe[src*="captcha"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, .h-captcha'));
+    const verification = Boolean(document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i]'))
+      || /código de verificação|verification code|two-factor|autenticação em duas etapas|2fa/i.test(bodyText);
     return {
       title: document.title || '',
-      text: (document.body?.innerText || '').slice(0, 7000),
+      text: bodyText.slice(0, 7000),
       elements,
-      hasPasswordField: elements.some(e => e.password),
-      captcha: /captcha|verify you are human|verifique que você é humano|are you a robot/i.test(document.body?.innerText || '')
-        || Boolean(document.querySelector('iframe[src*="captcha"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, .h-captcha')),
+      hasPasswordField,
+      loginDetected: hasPasswordField || (loginUrl && (hasUserField || hasLoginButton || loginText)),
+      captcha,
+      verification,
     };
-  });
+  }), { retry: true, actionLabel: 'observar página' });
   s._title = data.title || s._title;
-  return { url: s.page.url(), ...data };
+  rememberPage(s);
+  await snapshot(s, { force: true });
+  return { url: safePageUrl(s), ...data, status: publicStatus(s) };
 }
 
+/** Só considera login/captcha/2FA quando foi detectado na página real. */
 export function detectBlockers(observation) {
+  if (!observation) return null;
   if (observation.captcha) return 'captcha';
-  if (observation.hasPasswordField) return 'login';
+  if (observation.verification) return 'verification';
+  if (observation.loginDetected || observation.hasPasswordField) return 'login';
   return null;
 }
 
+const RETRYABLE_ACTIONS = new Set(['move', 'scroll', 'back', 'forward', 'reload', 'tab-switch']);
+
 export async function act(id, action, manual = false) {
-  const s = get(id); guard(s, manual);
-  const p = s.page;
-  switch (action.type) {
-    case 'click':
-      if (action.index !== undefined && action.index !== null) {
-        await p.locator(`[data-rael-index="${Number(action.index)}"]`).first().click({ timeout: 10000 });
-      } else if (action.selector) await p.click(action.selector, { timeout: 10000 });
-      else await p.mouse.click(action.x, action.y, { button: action.button || 'left' });
-      break;
-    case 'move': await p.mouse.move(action.x, action.y); break;
-    case 'fill': {
-      // O agente nunca preenche senha; login é sempre manual, pelo Israel.
-      const isPassword = await p.evaluate((idx) => {
-        const el = document.querySelector(`[data-rael-index="${idx}"]`);
-        return el?.getAttribute('type') === 'password';
-      }, Number(action.index)).catch(() => false);
-      if (isPassword && !manual) throw new Error('Campo de senha: só o Israel preenche, no controle manual.');
-      await p.locator(`[data-rael-index="${Number(action.index)}"]`).first().fill(String(action.text ?? ''), { timeout: 10000 });
-      break;
+  const s = get(id);
+  guard(s, manual);
+  const type = String(action?.type || '');
+  const run = async () => {
+    const p = s.page;
+    switch (type) {
+      case 'click':
+        if (action.index !== undefined && action.index !== null) {
+          await p.locator(`[data-rael-index="${Number(action.index)}"]`).first().click({ timeout: 10000 });
+        } else if (action.selector) await p.click(action.selector, { timeout: 10000 });
+        else await p.mouse.click(action.x, action.y, { button: action.button || 'left' });
+        break;
+      case 'move': await p.mouse.move(action.x, action.y); break;
+      case 'fill': {
+        const isPassword = await p.evaluate((idx) => {
+          const el = document.querySelector(`[data-rael-index="${idx}"]`);
+          return el?.getAttribute('type') === 'password';
+        }, Number(action.index)).catch(() => false);
+        if (isPassword && !manual) {
+          throw new BrowserError('Campo de senha: só o Israel preenche, no controle manual do cartão do navegador.', {
+            code: 'password_manual_only', sessionId: s.id, retryUrl: s.lastUrl,
+          });
+        }
+        await p.locator(`[data-rael-index="${Number(action.index)}"]`).first().fill(String(action.text ?? ''), { timeout: 10000 });
+        break;
+      }
+      case 'type':
+        if (action.selector) await p.fill(action.selector, action.text ?? '');
+        else await p.keyboard.type(action.text ?? '');
+        break;
+      case 'key': await p.keyboard.press(action.key); break;
+      case 'scroll': await p.mouse.wheel(0, action.dy ?? 600); break;
+      case 'back': await p.goBack({ waitUntil: 'domcontentloaded' }).catch(() => {}); break;
+      case 'forward': await p.goForward({ waitUntil: 'domcontentloaded' }).catch(() => {}); break;
+      case 'reload': await p.reload({ waitUntil: 'domcontentloaded' }); break;
+      case 'tab-new': s.page = await s.context.newPage(); break;
+      case 'tab-switch': {
+        const pages = s.context.pages();
+        if (!pages[action.index]) throw new BrowserError('Essa aba não existe mais.', { code: 'tab_missing', sessionId: s.id, retryUrl: s.lastUrl });
+        s.page = pages[action.index];
+        await s.page.bringToFront();
+        break;
+      }
+      case 'tab-close': {
+        const pages = s.context.pages();
+        if (pages.length <= 1) throw new BrowserError('Não feche a única aba; encerre a sessão.', { code: 'tab_missing', sessionId: s.id, retryUrl: s.lastUrl });
+        await (pages[action.index] || s.page).close();
+        s.page = s.context.pages()[0];
+        break;
+      }
+      default:
+        throw new BrowserError('Não reconheci essa ação no navegador.', { code: 'unknown_action', sessionId: s.id, retryUrl: s.lastUrl });
     }
-    case 'type':
-      if (action.selector) await p.fill(action.selector, action.text ?? '');
-      else await p.keyboard.type(action.text ?? '');
-      break;
-    case 'key': await p.keyboard.press(action.key); break;
-    case 'scroll': await p.mouse.wheel(0, action.dy ?? 600); break;
-    case 'back': await p.goBack({ waitUntil: 'domcontentloaded' }).catch(() => {}); break;
-    case 'forward': await p.goForward({ waitUntil: 'domcontentloaded' }).catch(() => {}); break;
-    case 'reload': await p.reload({ waitUntil: 'domcontentloaded' }); break;
-    case 'tab-new': s.page = await s.context.newPage(); break;
-    case 'tab-switch': {
-      const pages = s.context.pages();
-      if (!pages[action.index]) throw new Error('Aba inexistente.');
-      s.page = pages[action.index]; await s.page.bringToFront(); break;
-    }
-    case 'tab-close': {
-      const pages = s.context.pages();
-      if (pages.length <= 1) throw new Error('Não feche a única aba; encerre a sessão.');
-      await (pages[action.index] || s.page).close();
-      s.page = s.context.pages()[0]; break;
-    }
-    default: throw new Error(`Ação desconhecida: ${action.type}`);
+  };
+
+  await withRecovery(s, run, {
+    retry: RETRYABLE_ACTIONS.has(type),
+    actionLabel: `ação ${type || 'desconhecida'}`,
+  });
+
+  // Espera/título são só acabamento: se a sessão fechar aqui, a ação já
+  // aconteceu; recupera sem repetir e sem transformar em erro para o Israel.
+  try {
+    await s.page.waitForTimeout(350);
+    s._title = await s.page.title();
+  } catch (e) {
+    if (isClosedError(e)) await recoverSession(s.id).catch(() => {});
   }
-  await p.waitForTimeout(350).catch(() => {});
-  s._title = await p.title().catch(() => '');
-  log(s, `${manual ? 'manual' : 'ia'}: ${action.type}`, action.url || action.key || '');
-  return status(id);
+  rememberPage(s);
+  log(s, `${manual ? 'manual' : 'ia'}: ${type}`, action?.url || action?.key || '');
+  await snapshot(s, { force: true });
+  return publicStatus(s);
 }
 
 export function setMode(id, mode) {
   const s = get(id);
-  s.mode = mode; s.paused = mode === 'manual' ? s.paused : false;
-  log(s, mode === 'manual' ? 'controle assumido pelo usuário' : 'controle devolvido à IA');
-  return status(id);
+  s.mode = mode === 'manual' ? 'manual' : 'ai';
+  if (s.mode === 'ai') s.paused = false;
+  log(s, s.mode === 'manual' ? 'controle assumido pelo usuário' : 'controle devolvido à IA');
+  return publicStatus(s);
 }
+
 export function setPaused(id, paused) {
-  const s = get(id); s.paused = paused;
-  log(s, paused ? 'automação pausada' : 'automação retomada');
-  return status(id);
-}
-export async function stopSession(id) {
   const s = get(id);
+  s.paused = Boolean(paused);
+  log(s, s.paused ? 'automação pausada' : 'automação retomada');
+  return publicStatus(s);
+}
+
+export async function stopSession(id) {
+  const s = sessions.get(id);
   sessions.delete(id);
-  await s.browser.close().catch(() => {});
+  if (s) {
+    s.storageState = null;
+    s.reconnect = null;
+    await s.browser?.close?.().catch(() => {});
+  }
   return { ok: true };
 }
+
 export const browserAvailable = async () => { try { await load(); return true; } catch { return false; } };
