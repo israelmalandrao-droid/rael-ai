@@ -459,6 +459,14 @@ details.card summary { font-weight: 700; color: inherit; }
 .browser-instruct summary { cursor: pointer; font-weight: 700; color: var(--accent); padding: 6px 0; }
 .browser-tabs { margin-top: 8px; }
 .browser-live-hint { margin: 8px 0 0; line-height: 1.4; }
+.browser-captcha-hint {
+  margin: 0 0 10px; padding: 11px 12px; border-radius: 12px;
+  background: #fef3c7; color: #92400e; border: 1px solid #f59e0b;
+  font-size: .92rem; font-weight: 650; line-height: 1.4;
+}
+.browser-captcha-hint[hidden] { display: none; }
+.browser-refresh-screen { width: 100%; min-height: 48px; margin-bottom: 10px; }
+.browser-refresh-screen[hidden] { display: none; }
 @media (max-width: 430px) {
   .browser-live-card { padding: 10px; }
   .browser-url-form { flex-wrap: wrap; }

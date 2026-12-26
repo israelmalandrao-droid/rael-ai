@@ -1198,6 +1198,10 @@ function browserStateText() {
     ? Math.max(0, Math.ceil((browserStatus.remoteExpiresAt - Date.now()) / 1000))
     : browserStatus?.secondsRemaining;
   const countdown = Number.isFinite(secs) ? ` · sessão gratuita ~${secs}s` : '';
+  if (browserStatus?.blocker === 'captcha' || browserStatus?.captcha) {
+    const warn = Number.isFinite(secs) && secs <= 30 ? ' ⚠️ vai reiniciar já já' : '';
+    return '🧩 captcha na tela — você resolve, eu espero' + countdown + warn;
+  }
   return (manualMode ? '🖐 você está no controle' : '🤖 IA no controle') + countdown;
 }
 function setBrowserMessage(text) {
@@ -1469,13 +1473,20 @@ async function refreshBrowserScreenshot() {
     }
   }
 }
+let browserMirrorTick = 0;
 async function refreshBrowserMirror() {
   renderBrowserCards();
   if (!browserId || browserPolling) return;
   browserPolling = true;
   try {
-    const status = await browserApi('status');
-    setBrowserStatus(status);
+    browserMirrorTick += 1;
+    const inCaptcha = browserStatus?.blocker === 'captcha' || browserStatus?.captcha;
+    // Durante o captcha: só espelhar a tela (leve, sem observar/recarregar a
+    // página nem forçar recuperação). O estado é conferido de vez em quando.
+    if (!inCaptcha || browserMirrorTick % 6 === 0) {
+      const status = await browserApi('status');
+      setBrowserStatus(status);
+    }
     await refreshBrowserScreenshot();
   } catch (e) {
     handleBrowserError(e, { quiet: true });
@@ -1493,7 +1504,7 @@ function startBrowserPolling() {
   if (!browserTimer) {
     browserTimer = setInterval(() => {
       if (browserId && browserMirrorVisible() && !browserGestureActive) refreshBrowserMirror();
-    }, 1200);
+    }, 800);
   }
   if (!browserCountdownTimer) {
     browserCountdownTimer = setInterval(() => {
@@ -1546,6 +1557,10 @@ function createBrowserCard(kind = 'sites') {
   screenStage.append(screen, touchMarker, gestureHint);
 
   const statusText = makeEl('p', 'result browser-live-status', 'Navegador desligado.');
+  const captchaHint = makeEl('p', 'browser-captcha-hint',
+    '🧩 Captcha: o site desconfiou porque este navegador fica num servidor, não no seu celular. Selecione as imagens e toque em “Verificar” na tela acima. Não feche esta tela — eu congelei a automação e continuo depois que você devolver o controle.');
+  captchaHint.hidden = true;
+  captchaHint.setAttribute('aria-live', 'polite');
 
   const actions = makeEl('div', 'browser-live-actions');
   const open = makeEl('button', 'btn primary big', '▶ Abrir navegador real');
@@ -1582,6 +1597,8 @@ function createBrowserCard(kind = 'sites') {
   typeStatus.setAttribute('aria-live', 'polite');
   typeForm.append(typeInput, showType, backspaceBtn, typeBtn, enterBtn);
 
+  const refreshScreen = makeEl('button', 'btn big browser-refresh-screen', '↻ Atualizar tela');
+  refreshScreen.type = 'button';
   const scrollRow = makeEl('div', 'btn-row browser-scroll-row');
   const scrollUp = makeEl('button', 'btn ghost', '⬆ Rolar para cima');
   scrollUp.type = 'button';
@@ -1602,10 +1619,10 @@ function createBrowserCard(kind = 'sites') {
   const tabs = makeEl('div', 'web-links browser-tabs');
   const hint = makeEl('p', 'muted small browser-live-hint');
 
-  card.append(head, urlForm, actions, screenStage, statusText, typeForm, typeStatus, scrollRow, instructDetails, tabs, hint);
+  card.append(head, urlForm, actions, captchaHint, screenStage, refreshScreen, statusText, typeForm, typeStatus, scrollRow, instructDetails, tabs, hint);
   card._refs = {
     state, urlForm, back, forward, reload, urlInput, screenStage, screen, touchMarker, gestureHint, statusText,
-    open, take, give, retry, stop, typeForm, typeInput, showType, backspaceBtn, typeBtn, enterBtn, typeStatus,
+    open, take, give, retry, stop, captchaHint, refreshScreen, typeForm, typeInput, showType, backspaceBtn, typeBtn, enterBtn, typeStatus,
     scrollRow, scrollUp, scrollDownBtn, instructDetails, tabs, hint,
   };
   browserCards.add(card);
@@ -1615,6 +1632,9 @@ function createBrowserCard(kind = 'sites') {
   take.onclick = () => browserMode('manual');
   give.onclick = () => browserMode('ai');
   stop.onclick = () => stopBrowser();
+  // Atualizar tela = só novo screenshot; nunca recarrega a página (recarregar
+  // no meio do captcha faz o site pedir tudo de novo e dá erro).
+  refreshScreen.onclick = () => refreshBrowserScreenshot();
   urlForm.addEventListener('submit', (e) => {
     e.preventDefault();
     browserGoto(urlInput.value);
@@ -1855,7 +1875,7 @@ function createBrowserCard(kind = 'sites') {
     setTypeStatus('👆 Clicando na página…');
     const result = await browserAct(
       { type: 'click', x: point.x, y: point.y },
-      { manual: true, quiet: true, refreshDelay: 80 },
+      { manual: true, quiet: true, refreshDelay: 40 },
     );
     const focused = result?.actionResult?.focused;
     if (focused?.editable) {
@@ -2027,6 +2047,9 @@ function renderBrowserCard(card) {
   r.retry.hidden = !browserFailed;
   r.stop.hidden = !active;
   for (const btn of [r.open, r.take, r.give, r.retry, r.stop]) btn.disabled = browserBusy;
+  const inCaptcha = Boolean(active && (browserStatus?.blocker === 'captcha' || browserStatus?.captcha));
+  r.captchaHint.hidden = !inCaptcha;
+  r.refreshScreen.hidden = !active;
   r.typeForm.hidden = !active;
   r.typeStatus.hidden = !active;
   r.typeBtn.classList.toggle('ready', Boolean(active && manualMode && remoteFocusedField?.editable));
@@ -2034,9 +2057,11 @@ function renderBrowserCard(card) {
   r.instructDetails.hidden = !active;
   r.back.disabled = r.forward.disabled = r.reload.disabled = !active || browserBusy;
   r.hint.textContent = active
-    ? (manualMode
+    ? ((browserStatus?.blocker === 'captcha' || browserStatus?.captcha)
+      ? 'Selecione as imagens e toque em “Verificar”; não feche esta tela. Se a imagem não mudar, toque em “↻ Atualizar tela” (isso não recarrega a página). Quando passar, toque em “Devolver pra IA”.'
+      : manualMode
       ? 'Toque curto clica, arrastar rola a página. Ao tocar num campo, digite no campo abaixo: cada letra vai direto para o site e fica oculta por padrão — bom para senha. Nunca mande senha no chat.'
-      : 'A tela atualiza sozinha. Para fazer login ou resolver captcha, toque em “Assumir controle”.')
+        : 'A tela atualiza sozinha. Para fazer login ou resolver captcha, toque em “Assumir controle”.')
     : 'Com o token gratuito do Browserless salvo em Ajustes, o Chrome real abre aqui e na conversa, na mesma sessão.';
   r.tabs.innerHTML = '';
   for (const tab of browserStatus?.tabs || []) {
