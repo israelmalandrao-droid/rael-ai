@@ -174,7 +174,7 @@
         <button id="themeBtn" class="btn ghost">🌙 Escuro</button>
       </div>
       <div class="row-between"><span>Servidor</span><span id="healthLine" class="muted">verificando…</span></div>
-      <div class="row-between"><span>Versão</span><span class="muted">RAEL.AI 0.3.0</span></div>
+      <div class="row-between"><span>Versão</span><span class="muted">RAEL.AI 0.3.1</span></div>
     </div>
 
     <div class="card" id="browserlessCard">
@@ -189,7 +189,7 @@
       </label>
       <button id="saveBrowserlessBtn" class="btn primary block">Salvar token neste aparelho</button>
       <p id="browserlessStatus" class="result" hidden></p>
-      <p class="muted small">O token fica só neste aparelho, como sua chave de IA. Ele vai ao servidor só para abrir a sessão do navegador e nunca fica guardado lá.</p>
+      <p class="muted small">O token fica neste aparelho, como sua chave de IA. Enquanto a sessão estiver ativa, ele fica só na memória temporária do servidor para reconectar quando a sessão gratuita fechar — nunca em disco ou registro.</p>
     </div>
 
     <div class="card">
@@ -247,36 +247,7 @@
       <h3>🧭 Navegador real — qualquer site, com login</h3>
       <p class="muted" id="realBrowserHint">Chrome de verdade na nuvem (Browserless gratuito). Você vê a tela ao vivo, pode <strong>assumir o controle</strong> tocando na imagem, digitar sua senha você mesmo e resolver captcha/2FA. Depois devolve o controle e a RAEL.AI continua. Sessões gratuitas são curtas e têm cota mensal; alguns sites bloqueiam automação e login de banco/Google pode recusar — ela tenta qualquer site público, sem prometer 100%.</p>
       <p id="browserlessMissing" class="result" hidden>⚠️ Falta ativar: cole seu token gratuito do Browserless em <strong>Ajustes → Navegador real</strong>. Sem ele, o modo leitor aqui em cima continua funcionando.</p>
-      <div class="btn-row">
-        <button id="bStart" class="btn primary">▶ Ligar navegador</button>
-        <button id="bStop" class="btn danger-ghost">⏹ Encerrar</button>
-        <button id="bTake" class="btn warn" hidden>🖐 Assumir controle</button>
-        <button id="bGive" class="btn" hidden>🤖 Devolver à IA</button>
-      </div>
-      <form id="bGotoForm" class="inline-form">
-        <button type="button" id="bBack" class="btn ghost" title="Voltar">←</button>
-        <button type="button" id="bForward" class="btn ghost" title="Avançar">→</button>
-        <button type="button" id="bReload" class="btn ghost" title="Recarregar">↻</button>
-        <input id="bUrl" placeholder="https://exemplo.com" inputmode="url" autocomplete="off">
-        <button class="btn">Abrir</button>
-      </form>
-      <form id="bInstructForm" class="inline-form">
-        <input id="bInstruction" placeholder="Peça à IA: procure fone bluetooth e me diga o menor preço">
-        <button class="btn primary">Pedir à IA</button>
-      </form>
-      <p id="bStatus" class="result">Navegador desligado.</p>
-      <img id="bScreen" class="browser-screen" alt="Tela ao vivo do navegador real" hidden>
-      <div class="inline-form">
-        <input id="bType" placeholder="Digitar na página (modo manual)" autocomplete="off">
-        <button id="bTypeBtn" class="btn">Digitar</button>
-        <button id="bEnter" class="btn">Enter</button>
-      </div>
-      <div class="btn-row">
-        <button id="bScrollUp" class="btn ghost">⬆ Rolar para cima</button>
-        <button id="bScrollDown" class="btn ghost">⬇ Rolar para baixo</button>
-      </div>
-      <div id="bTabs" class="web-links"></div>
-      <p class="muted small">No modo manual, toque na imagem da tela para clicar na página real. Sua senha é digitada por você direto no site — nunca mande senha no chat.</p>
+      <div id="sitesBrowserCard"></div>
     </div>
   </section>
 </main>

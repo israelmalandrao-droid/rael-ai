@@ -1,4 +1,4 @@
-/* RAEL.AI v0.3.0 — conversa, sites de verdade (ler/pesquisar/login), chave no aparelho (BYOK). */
+/* RAEL.AI v0.3.1 — conversa, sites de verdade (ler/pesquisar/login), chave no aparelho (BYOK). */
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
@@ -68,6 +68,7 @@ function showView(name) {
   $$('.view').forEach(v => v.classList.toggle('active', v.id === 'view-' + name));
   $$('.tabbar button').forEach(b => b.classList.toggle('active', b.dataset.view === name));
   if (name === 'chat') setTimeout(() => $('#chatInput').focus(), 50);
+  if ((name === 'web' || name === 'chat') && typeof refreshBrowserMirror === 'function') refreshBrowserMirror();
 }
 $$('.tabbar button').forEach(b => b.onclick = () => showView(b.dataset.view));
 $$('[data-goto]').forEach(b => b.onclick = () => showView(b.dataset.goto));
@@ -88,7 +89,15 @@ async function api(path, opts = {}) {
     throw new Error('Sem conexão com o servidor. Confira sua internet e tente de novo.');
   }
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `Erro ${res.status}. Tente de novo.`);
+  if (!res.ok) {
+    const err = new Error(body.error || `Erro ${res.status}. Tente de novo.`);
+    err.code = body.code || '';
+    err.retryUrl = body.retryUrl || '';
+    err.sessionId = body.sessionId || '';
+    err.recovered = Boolean(body.recovered);
+    err.status = body.status || null;
+    throw err;
+  }
   return body;
 }
 /* Modelos lotados recentemente: ficam de fora por 10 min (cooldown). */
@@ -253,6 +262,7 @@ function renderMessages() {
     box.append(bubbleEl(m.role, m.content, m.imageThumb, m.sources).wrap);
   }
   $('#emptyState').hidden = conv.messages.length > 0;
+  if (conv.messages.length && typeof mountChatBrowserCardIfActive === 'function') mountChatBrowserCardIfActive();
   scrollDown();
 }
 
@@ -361,6 +371,8 @@ async function sendChat(text, { retry = false } = {}) {
   $('#stopBtn').hidden = false;
   chatAbort = new AbortController();
   let modelNote = '';
+  let sawBrowserSession = false;
+  let scrollToBrowserCard = false;
   let chatSources = [];
   let sourcesBox = null;
   const renderSources = () => {
@@ -407,7 +419,20 @@ async function sendChat(text, { retry = false } = {}) {
           span.textContent = full;
           scrollDown();
         } else if (event === 'browser_session') {
-          sessionStorage.setItem('rael.browserSession', data.sessionId);
+          sawBrowserSession = true;
+          setBrowserSession(data.sessionId, data.status);
+          mountChatBrowserCard(bubble);
+          scrollDown();
+        } else if (event === 'browser_status') {
+          sawBrowserSession = true;
+          if (data.sessionId) setBrowserSession(data.sessionId, data.status);
+          mountChatBrowserCard(bubble);
+        } else if (event === 'browser_error') {
+          sawBrowserSession = true;
+          if (data.sessionId) setBrowserSession(data.sessionId, data.status);
+          mountChatBrowserCard(bubble);
+          showBrowserRetry(data.text, data.retryUrl);
+          scrollDown();
         } else if (event === 'confirm') {
           const box = document.createElement('div');
           box.className = 'confirm-box';
@@ -436,7 +461,11 @@ async function sendChat(text, { retry = false } = {}) {
           bubble.append(box);
           scrollDown();
         } else if (event === 'need_user') {
-          banner(data.text, { info: true, actionLabel: 'Assumir controle', onAction: () => showView('web') });
+          sawBrowserSession = true;
+          if (data.sessionId) setBrowserSession(data.sessionId, data.status);
+          mountChatBrowserCard(bubble);
+          setBrowserMessage('🖐 Você está no controle. Toque na tela para clicar e digitar direto no site.');
+          scrollToBrowserCard = true;
         } else if (event === 'sources') {
           chatSources = data.sources || chatSources;
           renderSources();
@@ -445,6 +474,12 @@ async function sendChat(text, { retry = false } = {}) {
           renderWait();
         } else if (event === 'done') {
           full = data.text || full;
+          if (data.needUser) scrollToBrowserCard = true;
+          if (data.browserSessionId) {
+            sawBrowserSession = true;
+            setBrowserSession(data.browserSessionId, data.browserStatus);
+            mountChatBrowserCard(bubble);
+          }
           if (data.sources?.length) { chatSources = data.sources; renderSources(); }
           markCooldowns(data.failedModels);
           if (data.fellBackFrom) {
@@ -461,7 +496,7 @@ async function sendChat(text, { retry = false } = {}) {
           }
         } else if (event === 'error') {
           markCooldowns(data.failedModels);
-          throw Object.assign(new Error(data.text), { code: data.code });
+          throw Object.assign(new Error(data.text), { code: data.code, retryUrl: data.retryUrl || '', sessionId: data.browserSessionId || '', status: data.browserStatus || null });
         }
       }
     }
@@ -473,7 +508,7 @@ async function sendChat(text, { retry = false } = {}) {
     } catch (e) {
       // Servidor gratuito acordando (cold start): espera e tenta 1 vez.
       const networkish = e.name === 'TypeError' || /fetch|network|servidor respondeu 5/i.test(e.message);
-      if (networkish && !full && !chatAbort.signal.aborted) {
+      if (networkish && !full && !sawBrowserSession && !chatAbort.signal.aborted) {
         waitText = 'O servidor gratuito estava dormindo, acordando ele para você…';
         renderWait();
         await new Promise(r => setTimeout(r, 8000));
@@ -498,19 +533,31 @@ async function sendChat(text, { retry = false } = {}) {
       wrap.className = 'msg error';
       span.textContent = '⚠️ ' + e.message;
       const needsKey = e.code === 'no_key' || e.code === 'invalid_key';
+      const browserRetry = String(e.code || '').startsWith('browser_');
       const canRetry = ['all_models_busy', 'provider_down', 'rate_limit', 'timeout', 'network'].includes(e.code);
+      if (browserRetry) {
+        if (e.sessionId) setBrowserSession(e.sessionId, e.status);
+        mountChatBrowserCard(bubble);
+        showBrowserRetry(e.message, e.retryUrl);
+      }
       banner(e.message, needsKey
         ? { actionLabel: 'Abrir Chave de IA', onAction: () => showView('key') }
-        : canRetry
-          ? { actionLabel: 'Tentar de novo', onAction: () => { wrap.remove(); sendChat(text, { retry: true }); } }
-          : {});
+        : browserRetry
+          ? { actionLabel: 'Tentar de novo', onAction: () => recoverBrowser(e.retryUrl) }
+          : canRetry
+            ? { actionLabel: 'Tentar de novo', onAction: () => { wrap.remove(); sendChat(text, { retry: true }); } }
+            : {});
     }
   } finally {
     clearInterval(waitTimer);
     $('#sendBtn').hidden = false;
     $('#stopBtn').hidden = true;
     chatAbort = null;
-    scrollDown();
+    if (scrollToBrowserCard && chatBrowserCard) {
+      chatBrowserCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else {
+      scrollDown();
+    }
   }
 }
 function escapeHtml(s) {
@@ -833,7 +880,11 @@ $('#wipeBtn').onclick = () => {
   if (!confirm('Apagar chave, conversas e projetos salvos neste aparelho?')) return;
   ['byok', 'conversations', 'currentId', 'projects', 'adminToken', 'modelCooldown', 'browserlessToken'].forEach(k => store.del(k));
   const webSid = sessionStorage.getItem('rael.webSession');
-  if (webSid) { fetch('/api/web/session/end', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId: webSid }) }).catch(() => {}); sessionStorage.removeItem('rael.webSession'); } sessionStorage.removeItem('rael.browserSession'); if ($('#browserlessToken')) $('#browserlessToken').value = ''; refreshBrowserlessUi();
+  if (webSid) { fetch('/api/web/session/end', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId: webSid }) }).catch(() => {}); sessionStorage.removeItem('rael.webSession'); }
+  if (typeof stopBrowser === 'function') stopBrowser();
+  else sessionStorage.removeItem('rael.browserSession');
+  if ($('#browserlessToken')) $('#browserlessToken').value = '';
+  refreshBrowserlessUi();
   byok = null; conversations = []; currentId = null; projects = [];
   $('#keyInput').value = '';
   refreshStatus(); renderMessages(); renderProjectLists(); renderHistory();
@@ -1075,10 +1126,22 @@ $('#webEndSession').onclick = async () => {
 refreshSessionBar();
 refreshWebNav();
 
-/* ---------- Navegador real (Browserless) + controle manual ---------- */
+/* ---------- Navegador real espelhado (chat + aba Sites, mesma sessão) ---------- */
 let browserId = sessionStorage.getItem('rael.browserSession') || null;
+let browserStatus = null;
 let browserTimer = null;
+let browserCountdownTimer = null;
+let browserPolling = false;
+let browserBusy = false;
+let browserFailed = false;
+let browserMessage = '';
+let browserRetryUrl = '';
+let browserScreenshotUrl = '';
+let lastBrowserUrl = '';
+let lastRecoveryCount = 0;
 let manualMode = false;
+let chatBrowserCard = null;
+const browserCards = new Set();
 
 function refreshBrowserlessUi() {
   const has = Boolean(store.get('browserlessToken', ''));
@@ -1087,7 +1150,7 @@ function refreshBrowserlessUi() {
   st.hidden = !has;
   if (has) {
     st.className = 'result ok';
-    st.textContent = '✅ Token salvo neste aparelho. O navegador real já pode ser ligado na aba Sites ou pedindo no chat.';
+    st.textContent = '✅ Token salvo neste aparelho. Peça no chat ou abra o navegador na aba Sites — a tela aparece espelhada na conversa.';
   }
 }
 $('#browserlessToken').value = store.get('browserlessToken', '');
@@ -1102,197 +1165,539 @@ $('#saveBrowserlessBtn').onclick = () => {
   if (!token) { toast('Cole o token do Browserless primeiro 🙂'); return; }
   store.set('browserlessToken', token);
   refreshBrowserlessUi();
-  toast('✅ Token salvo! Ligue o navegador na aba Sites.');
+  toast('✅ Token salvo! Peça no chat ou abra na aba Sites.');
 };
 refreshBrowserlessUi();
 
-function bStatus(text, isErr = false) {
-  const el = $('#bStatus');
-  el.textContent = text;
-  el.className = 'result' + (isErr ? ' err' : '');
+function browserToken() { return store.get('browserlessToken', ''); }
+function normalizeBrowserUrl(url) {
+  const value = String(url || '').trim();
+  if (!value) return '';
+  return /^https?:\/\//i.test(value) ? value : 'https://' + value;
 }
-async function browserCall(path, body) {
-  return api(`/api/browser/${browserId}/${path}`, body ? { method: 'POST', body: JSON.stringify(body) } : {});
+function browserStateText() {
+  if (!browserId) return 'desligado';
+  if (browserBusy || browserStatus?.state === 'recovering' || browserStatus?.state === 'starting') return '⏳ ligando/reiniciando…';
+  if (browserFailed || browserStatus?.state === 'failed') return '⚠️ sessão fechada';
+  const secs = browserStatus?.remoteExpiresAt
+    ? Math.max(0, Math.ceil((browserStatus.remoteExpiresAt - Date.now()) / 1000))
+    : browserStatus?.secondsRemaining;
+  const countdown = Number.isFinite(secs) ? ` · sessão gratuita ~${secs}s` : '';
+  return (manualMode ? '🖐 você está no controle' : '🤖 IA no controle') + countdown;
 }
-function renderBrowserStatus(st) {
-  if (!st) return;
-  if (st.url && st.url !== 'about:blank') $('#bUrl').value = st.url;
-  manualMode = st.mode === 'manual';
-  $('#bTake').hidden = manualMode;
-  $('#bGive').hidden = !manualMode;
-  const tabs = $('#bTabs');
-  tabs.innerHTML = '';
-  (st.tabs || []).forEach((tab) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'web-link';
-    btn.textContent = (tab.active ? '● ' : '') + (tab.url || 'nova aba');
-    btn.onclick = async () => {
-      try { renderBrowserStatus(await browserCall('act', { manual: manualMode, action: { type: 'tab-switch', index: tab.index } })); refreshScreen(); }
-      catch (e) { bStatus('❌ ' + e.message, true); }
-    };
-    tabs.append(btn);
+function setBrowserMessage(text) {
+  browserMessage = text || '';
+  renderBrowserCards();
+}
+function showBrowserRetry(text, retryUrl = '') {
+  browserFailed = true;
+  browserRetryUrl = retryUrl || browserStatus?.retryUrl || lastBrowserUrl || '';
+  if (browserRetryUrl) lastBrowserUrl = browserRetryUrl;
+  browserMessage = text || 'A sessão gratuita fechou. Toque em “Tentar de novo” que eu reabro na mesma página.';
+  renderBrowserCards();
+}
+function setBrowserSession(id, status = null) {
+  if (id) {
+    browserId = id;
+    sessionStorage.setItem('rael.browserSession', id);
+  }
+  if (status) setBrowserStatus(status);
+  else renderBrowserCards();
+  startBrowserPolling();
+}
+function setBrowserStatus(status, message = '') {
+  if (!status) { renderBrowserCards(); return; }
+  browserStatus = status;
+  browserId = status.id || browserId;
+  if (browserId) sessionStorage.setItem('rael.browserSession', browserId);
+  manualMode = status.mode === 'manual';
+  browserFailed = status.state === 'failed';
+  const url = status.url && status.url !== 'about:blank' ? status.url : status.retryUrl;
+  if (url) lastBrowserUrl = url;
+  if (status.notice && status.recoveryCount > lastRecoveryCount) {
+    lastRecoveryCount = status.recoveryCount;
+    browserMessage = '✅ ' + status.notice;
+    toast(status.notice);
+  } else if (message) {
+    browserMessage = message;
+  } else if (!browserFailed && status.notice && !browserMessage) {
+    browserMessage = status.notice;
+  }
+  renderBrowserCards();
+  startBrowserPolling();
+}
+function clearBrowserSession(message = '') {
+  browserId = null;
+  browserStatus = null;
+  manualMode = false;
+  browserFailed = false;
+  browserRetryUrl = '';
+  sessionStorage.removeItem('rael.browserSession');
+  if (message) browserMessage = message;
+  renderBrowserCards();
+}
+async function browserApi(path, body) {
+  if (!browserId) throw new Error('O navegador ainda não está aberto.');
+  const token = browserToken();
+  if (body === undefined) {
+    return api(`/api/browser/${browserId}/${path}`, {
+      headers: token ? { 'x-browserless-token': token } : {},
+    });
+  }
+  return api(`/api/browser/${browserId}/${path}`, {
+    method: 'POST',
+    body: JSON.stringify({ ...body, ...(token ? { browserlessToken: token } : {}) }),
   });
 }
-async function refreshScreen() {
-  if (!browserId) return;
-  try {
-    const res = await fetch(`/api/browser/${browserId}/screenshot`);
-    if (!res.ok) return;
-    const blob = await res.blob();
-    const img = $('#bScreen');
-    const old = img.src;
-    img.src = URL.createObjectURL(blob);
-    if (old.startsWith('blob:')) URL.revokeObjectURL(old);
-    img.hidden = false;
-  } catch { /* sessão pode ter caído */ }
-}
-function startScreenPolling() {
-  clearInterval(browserTimer);
-  browserTimer = setInterval(() => {
-    if ($('#view-web').classList.contains('active')) refreshScreen();
-  }, 1500);
-}
-$('#bStart').onclick = async () => {
-  const token = store.get('browserlessToken', '');
-  if (!token) {
-    bStatus('⚠️ Falta o token gratuito do Browserless. Cole em Ajustes → Navegador real (conta gratuita sem cartão em browserless.io/sign-up).', true);
-    showView('settings');
-    return;
-  }
-  bStatus('⏳ Ligando o Chrome real no Browserless…');
-  try {
-    const st = await api('/api/browser/start', { method: 'POST', body: JSON.stringify({ browserlessToken: token }) });
-    browserId = st.id;
-    sessionStorage.setItem('rael.browserSession', browserId);
-    renderBrowserStatus(st);
-    bStatus('✅ Navegador real ligado! Abra um endereço, peça algo à IA ou assuma o controle para fazer login.');
-    startScreenPolling();
-    refreshScreen();
-  } catch (e) {
-    bStatus('❌ ' + e.message, true);
-  }
-};
-$('#bStop').onclick = async () => {
-  if (!browserId) return;
-  try { await browserCall('stop', {}); } catch { /* já caiu */ }
-  browserId = null;
-  sessionStorage.removeItem('rael.browserSession');
-  clearInterval(browserTimer);
-  $('#bScreen').hidden = true;
-  bStatus('Navegador encerrado. Isso economiza sua cota gratuita.');
-};
-async function ensureManual() {
-  if (!browserId) { toast('Ligue o navegador primeiro.'); return false; }
-  if (!manualMode) {
-    renderBrowserStatus(await browserCall('mode', { mode: 'manual' }));
-    bStatus('🖐 Você está no controle. Toque na tela para clicar; digite sua senha você mesmo, direto no site.');
-  }
-  return true;
-}
-$('#bTake').onclick = async () => {
-  try { await ensureManual(); } catch (e) { bStatus('❌ ' + e.message, true); }
-};
-$('#bGive').onclick = async () => {
-  if (!browserId) return;
-  try {
-    renderBrowserStatus(await browserCall('mode', { mode: 'ai' }));
-    bStatus('🤖 Controle devolvido à IA. Peça algo no chat ou aqui embaixo.');
-  } catch (e) { bStatus('❌ ' + e.message, true); }
-};
-$('#bGotoForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  if (!browserId) return toast('Ligue o navegador primeiro.');
-  const url = $('#bUrl').value.trim();
-  if (!url) return;
-  bStatus('⏳ Abrindo ' + url + '…');
-  try {
-    const st = await browserCall('goto', { url: /^https?:\/\//.test(url) ? url : 'https://' + url, manual: manualMode });
-    renderBrowserStatus(st);
-    bStatus('✅ ' + (st.title || st.url || 'Página aberta.'));
-    refreshScreen();
-  } catch (err) { bStatus('❌ ' + err.message, true); }
-});
-async function browserNavAction(type) {
-  if (!browserId) return toast('Ligue o navegador primeiro.');
-  try {
-    renderBrowserStatus(await browserCall('act', { manual: manualMode, action: { type } }));
-    setTimeout(refreshScreen, 500);
-  } catch (e) { bStatus('❌ ' + e.message, true); }
-}
-$('#bBack').onclick = () => browserNavAction('back');
-$('#bForward').onclick = () => browserNavAction('forward');
-$('#bReload').onclick = () => browserNavAction('reload');
-$('#bInstructForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  if (!browserId) return toast('Ligue o navegador primeiro.');
-  const instruction = $('#bInstruction').value.trim();
-  if (!instruction) return;
-  if (!byok?.apiKey) { bStatus('❌ Cole sua chave de IA primeiro (tela Chave IA).', true); return; }
-  if (manualMode) renderBrowserStatus(await browserCall('mode', { mode: 'ai' }));
-  bStatus('⏳ A IA está trabalhando no site… acompanhe pela tela ao vivo.');
-  try {
-    const r = await browserCall('instruct', { instruction, ...byokPayload() });
-    renderBrowserStatus(r.status);
-    bStatus((r.needUser ? '🖐 ' : '✅ ') + r.summary, Boolean(r.needUser));
-    if (r.needUser) await ensureManual();
-    refreshScreen();
-  } catch (err) {
-    if (/sensível|confirm/i.test(err.message) && confirm(err.message + '\n\nConfirmar mesmo assim?')) {
-      try {
-        const r = await browserCall('instruct', { instruction, confirmed: true, ...byokPayload() });
-        renderBrowserStatus(r.status);
-        bStatus(r.summary);
-        refreshScreen();
-        return;
-      } catch (e2) { bStatus('❌ ' + e2.message, true); return; }
+function handleBrowserError(error, { quiet = false } = {}) {
+  if (error?.status) setBrowserStatus(error.status);
+  const retryUrl = error?.retryUrl || browserStatus?.retryUrl || lastBrowserUrl;
+  if (['browser_session_recovery_failed', 'browser_session_closed', 'browser_session_expired', 'browser_session_missing'].includes(error?.code)) {
+    showBrowserRetry(error.message, retryUrl);
+    if (error.code === 'browser_session_missing' || error.code === 'browser_session_expired') {
+      const keepUrl = retryUrl;
+      clearBrowserSession(error.message);
+      lastBrowserUrl = keepUrl;
+      browserFailed = true;
+      browserRetryUrl = keepUrl;
+      renderBrowserCards();
     }
-    bStatus('❌ ' + err.message, true);
+  } else {
+    browserMessage = '❌ ' + (error?.message || 'Algo deu errado no navegador. Tente de novo.');
+    renderBrowserCards();
   }
-});
-$('#bScreen').addEventListener('click', async (e) => {
+  if (!quiet) toast(error?.message || 'Algo deu errado no navegador.');
+}
+
+async function startBrowser(url = '') {
+  const token = browserToken();
+  const targetUrl = normalizeBrowserUrl(url || lastBrowserUrl);
+  if (!token) {
+    browserMessage = '⚠️ Falta o token gratuito do Browserless. Cole em Ajustes → Navegador real (conta gratuita sem cartão).';
+    renderBrowserCards();
+    showView('settings');
+    return null;
+  }
+  browserBusy = true;
+  browserFailed = false;
+  browserMessage = '⏳ Ligando o Chrome real…';
+  renderBrowserCards();
+  try {
+    const status = await api('/api/browser/start', {
+      method: 'POST',
+      body: JSON.stringify({ browserlessToken: token, ...(targetUrl ? { url: targetUrl } : {}) }),
+    });
+    setBrowserStatus(status, targetUrl ? '✅ Navegador aberto na página.' : '✅ Navegador real ligado! Abra um endereço ou peça algo no chat.');
+    await refreshBrowserScreenshot();
+    return status;
+  } catch (e) {
+    handleBrowserError(e);
+    return null;
+  } finally {
+    browserBusy = false;
+    renderBrowserCards();
+  }
+}
+async function recoverBrowser(url = '') {
+  const targetUrl = normalizeBrowserUrl(url || browserRetryUrl || lastBrowserUrl);
+  if (!browserId) return startBrowser(targetUrl);
+  browserBusy = true;
+  browserMessage = '⏳ Reabrindo a sessão na mesma página…';
+  renderBrowserCards();
+  try {
+    const status = await browserApi('recover', { url: targetUrl || undefined });
+    browserFailed = false;
+    browserRetryUrl = '';
+    setBrowserStatus(status, '✅ Sessão reaberta na mesma página.');
+    await refreshBrowserScreenshot();
+    return status;
+  } catch (e) {
+    if (e.code === 'browser_session_missing' || e.code === 'browser_session_expired') {
+      clearBrowserSession();
+      return startBrowser(targetUrl);
+    }
+    handleBrowserError(e);
+    return null;
+  } finally {
+    browserBusy = false;
+    renderBrowserCards();
+  }
+}
+async function stopBrowser() {
+  const id = browserId;
+  try {
+    if (id) await browserApi('stop', {});
+  } catch { /* já fechou */ }
+  clearBrowserSession('Navegador encerrado. Isso economiza sua cota gratuita.');
+}
+async function browserMode(mode) {
+  if (!browserId) { toast('Abra o navegador primeiro.'); return; }
+  try {
+    if (browserFailed) await recoverBrowser();
+    const status = await browserApi('mode', { mode });
+    setBrowserStatus(status, mode === 'manual'
+      ? '🖐 Você está no controle. Toque na tela para clicar; digite sua senha você mesmo, direto no site.'
+      : '🤖 Controle devolvido pra IA. Peça algo no chat.');
+    await refreshBrowserScreenshot();
+  } catch (e) { handleBrowserError(e); }
+}
+async function browserGoto(url) {
+  const targetUrl = normalizeBrowserUrl(url);
+  if (!targetUrl) { toast('Digite o endereço do site.'); return; }
+  lastBrowserUrl = targetUrl;
+  if (!browserId) { await startBrowser(targetUrl); return; }
+  browserBusy = true;
+  browserMessage = '⏳ Abrindo ' + targetUrl + '…';
+  renderBrowserCards();
+  try {
+    const status = await browserApi('goto', { url: targetUrl, manual: manualMode });
+    setBrowserStatus(status, '✅ ' + (status.title || status.url || 'Página aberta.'));
+    await refreshBrowserScreenshot();
+  } catch (e) { handleBrowserError(e); }
+  finally { browserBusy = false; renderBrowserCards(); }
+}
+async function browserAct(action, { manual = manualMode, message = '' } = {}) {
+  if (!browserId) { toast('Abra o navegador primeiro.'); return null; }
+  try {
+    const status = await browserApi('act', { manual, action });
+    setBrowserStatus(status, message);
+    setTimeout(refreshBrowserScreenshot, 450);
+    return status;
+  } catch (e) {
+    handleBrowserError(e);
+    setTimeout(refreshBrowserScreenshot, 450);
+    return null;
+  }
+}
+async function browserInstruct(instruction) {
+  if (!browserId) { toast('Abra o navegador primeiro.'); return; }
+  if (!byok?.apiKey) { setBrowserMessage('❌ Cole sua chave de IA primeiro (tela Chave IA).'); showView('key'); return; }
+  try {
+    if (manualMode) setBrowserStatus(await browserApi('mode', { mode: 'ai' }));
+    browserBusy = true;
+    browserMessage = '⏳ A IA está trabalhando no site… acompanhe pela tela ao vivo.';
+    renderBrowserCards();
+    const result = await browserApi('instruct', { instruction, ...byokPayload() });
+    if (result.status) setBrowserStatus(result.status);
+    browserMessage = (result.needUser ? '🖐 ' : '✅ ') + result.summary;
+    if (result.needUser && !manualMode) await browserMode('manual');
+    renderBrowserCards();
+    await refreshBrowserScreenshot();
+  } catch (e) {
+    if (/sensível|confirm/i.test(e.message) && confirm(e.message + '\n\nConfirmar mesmo assim?')) {
+      try {
+        const result = await browserApi('instruct', { instruction, confirmed: true, ...byokPayload() });
+        if (result.status) setBrowserStatus(result.status);
+        browserMessage = result.summary;
+        renderBrowserCards();
+        await refreshBrowserScreenshot();
+        return;
+      } catch (e2) { handleBrowserError(e2); return; }
+    }
+    handleBrowserError(e);
+  } finally {
+    browserBusy = false;
+    renderBrowserCards();
+  }
+}
+
+async function refreshBrowserScreenshot() {
   if (!browserId) return;
   try {
-    if (!await ensureManual()) return;
-    const rect = e.target.getBoundingClientRect();
-    const x = Math.round((e.clientX - rect.left) / rect.width * 1280);
-    const y = Math.round((e.clientY - rect.top) / rect.height * 800);
-    renderBrowserStatus(await browserCall('act', { manual: true, action: { type: 'click', x, y } }));
-    setTimeout(refreshScreen, 600);
-  } catch (err) { bStatus('❌ ' + err.message, true); }
-});
-$('#bTypeBtn').onclick = async () => {
-  const text = $('#bType').value;
-  if (!text) return;
+    const token = browserToken();
+    const res = await fetch(`/api/browser/${browserId}/screenshot`, {
+      headers: token ? { 'x-browserless-token': token } : {},
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      const err = new Error(body.error || 'Não consegui espelhar a tela agora. Tente de novo.');
+      err.code = body.code || '';
+      err.retryUrl = body.retryUrl || '';
+      err.status = body.status || null;
+      throw err;
+    }
+    const blob = await res.blob();
+    const old = browserScreenshotUrl;
+    browserScreenshotUrl = URL.createObjectURL(blob);
+    if (old.startsWith('blob:')) URL.revokeObjectURL(old);
+    renderBrowserCards();
+  } catch (e) {
+    handleBrowserError(e, { quiet: true });
+  }
+}
+async function refreshBrowserMirror() {
+  renderBrowserCards();
+  if (!browserId || browserPolling) return;
+  browserPolling = true;
   try {
-    if (!await ensureManual()) return;
-    renderBrowserStatus(await browserCall('act', { manual: true, action: { type: 'type', text } }));
-    $('#bType').value = '';
-    setTimeout(refreshScreen, 500);
-  } catch (e) { bStatus('❌ ' + e.message, true); }
-};
-$('#bEnter').onclick = async () => {
-  try {
-    if (!await ensureManual()) return;
-    renderBrowserStatus(await browserCall('act', { manual: true, action: { type: 'key', key: 'Enter' } }));
-    setTimeout(refreshScreen, 800);
-  } catch (e) { bStatus('❌ ' + e.message, true); }
-};
-$('#bScrollDown').onclick = async () => {
-  try {
-    if (!await ensureManual()) return;
-    await browserCall('act', { manual: true, action: { type: 'scroll', dy: 650 } });
-    setTimeout(refreshScreen, 400);
-  } catch (e) { bStatus('❌ ' + e.message, true); }
-};
-$('#bScrollUp').onclick = async () => {
-  try {
-    if (!await ensureManual()) return;
-    await browserCall('act', { manual: true, action: { type: 'scroll', dy: -650 } });
-    setTimeout(refreshScreen, 400);
-  } catch (e) { bStatus('❌ ' + e.message, true); }
-};
-if (browserId) { startScreenPolling(); }
+    const status = await browserApi('status');
+    setBrowserStatus(status);
+    await refreshBrowserScreenshot();
+  } catch (e) {
+    handleBrowserError(e, { quiet: true });
+  } finally {
+    browserPolling = false;
+  }
+}
+function browserMirrorVisible() {
+  const chatVisible = $('#view-chat')?.classList.contains('active')
+    && chatBrowserCard && document.contains(chatBrowserCard);
+  const sitesVisible = $('#view-web')?.classList.contains('active');
+  return Boolean(chatVisible || sitesVisible);
+}
+function startBrowserPolling() {
+  if (!browserTimer) {
+    browserTimer = setInterval(() => {
+      if (browserId && browserMirrorVisible()) refreshBrowserMirror();
+    }, 1500);
+  }
+  if (!browserCountdownTimer) {
+    browserCountdownTimer = setInterval(() => {
+      for (const card of browserCards) {
+        if (card._refs?.state) card._refs.state.textContent = browserStateText();
+      }
+    }, 1000);
+  }
+}
+
+function makeEl(tag, className = '', text = '') {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text) el.textContent = text;
+  return el;
+}
+function createBrowserCard(kind = 'sites') {
+  const card = makeEl('section', 'browser-live-card');
+  card.dataset.browserCard = kind;
+  card.setAttribute('aria-label', 'Navegador real ao vivo');
+
+  const head = makeEl('div', 'browser-live-head');
+  const title = makeEl('strong', '', '🧭 Navegador real ao vivo');
+  const state = makeEl('span', 'browser-live-state', 'desligado');
+  head.append(title, state);
+
+  const urlForm = makeEl('form', 'browser-url-form');
+  const back = makeEl('button', 'btn ghost browser-nav-btn', '←');
+  back.type = 'button'; back.title = 'Voltar'; back.setAttribute('aria-label', 'Voltar');
+  const forward = makeEl('button', 'btn ghost browser-nav-btn', '→');
+  forward.type = 'button'; forward.title = 'Avançar'; forward.setAttribute('aria-label', 'Avançar');
+  const reload = makeEl('button', 'btn ghost browser-nav-btn', '↻');
+  reload.type = 'button'; reload.title = 'Recarregar'; reload.setAttribute('aria-label', 'Recarregar');
+  const urlInput = makeEl('input', 'browser-url-input');
+  urlInput.placeholder = 'https://exemplo.com';
+  urlInput.inputMode = 'url';
+  urlInput.autocomplete = 'off';
+  urlInput.setAttribute('aria-label', 'Endereço do site');
+  const openUrl = makeEl('button', 'btn', 'Abrir');
+  urlForm.append(back, forward, reload, urlInput, openUrl);
+
+  const screen = makeEl('img', 'browser-screen browser-live-screen');
+  screen.alt = 'Tela ao vivo do navegador real';
+  screen.hidden = true;
+
+  const statusText = makeEl('p', 'result browser-live-status', 'Navegador desligado.');
+
+  const actions = makeEl('div', 'browser-live-actions');
+  const open = makeEl('button', 'btn primary big', '▶ Abrir navegador real');
+  open.type = 'button';
+  const take = makeEl('button', 'btn warn big', '🖐 Assumir controle');
+  take.type = 'button';
+  const give = makeEl('button', 'btn primary big', '🤖 Devolver pra IA');
+  give.type = 'button';
+  const retry = makeEl('button', 'btn primary big', '↻ Tentar de novo');
+  retry.type = 'button';
+  const stop = makeEl('button', 'btn danger-ghost big', '⏹ Encerrar');
+  stop.type = 'button';
+  actions.append(open, take, give, retry, stop);
+
+  const typeForm = makeEl('form', 'browser-type-form');
+  const typeInput = makeEl('input', 'browser-type-input');
+  typeInput.type = 'password';
+  typeInput.placeholder = 'Digitar na página';
+  typeInput.autocomplete = 'off';
+  typeInput.setAttribute('aria-label', 'Digitar na página');
+  const showType = makeEl('button', 'btn ghost', 'Mostrar');
+  showType.type = 'button';
+  const typeBtn = makeEl('button', 'btn', 'Digitar');
+  typeBtn.type = 'submit';
+  const enterBtn = makeEl('button', 'btn', 'Enter');
+  enterBtn.type = 'button';
+  typeForm.append(typeInput, showType, typeBtn, enterBtn);
+
+  const scrollRow = makeEl('div', 'btn-row browser-scroll-row');
+  const scrollUp = makeEl('button', 'btn ghost', '⬆ Rolar para cima');
+  scrollUp.type = 'button';
+  const scrollDownBtn = makeEl('button', 'btn ghost', '⬇ Rolar para baixo');
+  scrollDownBtn.type = 'button';
+  scrollRow.append(scrollUp, scrollDownBtn);
+
+  const instructDetails = makeEl('details', 'browser-instruct');
+  const instructSummary = makeEl('summary', '', 'Pedir à IA neste site');
+  const instructForm = makeEl('form', 'browser-instruct-form');
+  const instructInput = makeEl('input', 'browser-instruct-input');
+  instructInput.placeholder = 'Ex.: procure fone bluetooth e me diga o menor preço';
+  instructInput.autocomplete = 'off';
+  const instructBtn = makeEl('button', 'btn primary', 'Pedir à IA');
+  instructForm.append(instructInput, instructBtn);
+  instructDetails.append(instructSummary, instructForm);
+
+  const tabs = makeEl('div', 'web-links browser-tabs');
+  const hint = makeEl('p', 'muted small browser-live-hint');
+
+  card.append(head, urlForm, actions, screen, statusText, typeForm, scrollRow, instructDetails, tabs, hint);
+  card._refs = {
+    state, urlForm, back, forward, reload, urlInput, screen, statusText,
+    open, take, give, retry, stop, typeForm, typeInput, showType, enterBtn,
+    scrollRow, scrollUp, scrollDownBtn, instructDetails, tabs, hint,
+  };
+  browserCards.add(card);
+
+  open.onclick = () => startBrowser(urlInput.value);
+  retry.onclick = () => recoverBrowser(browserRetryUrl || urlInput.value);
+  take.onclick = () => browserMode('manual');
+  give.onclick = () => browserMode('ai');
+  stop.onclick = () => stopBrowser();
+  urlForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    browserGoto(urlInput.value);
+  });
+  back.onclick = () => browserAct({ type: 'back' });
+  forward.onclick = () => browserAct({ type: 'forward' });
+  reload.onclick = () => browserAct({ type: 'reload' });
+  screen.addEventListener('click', async (e) => {
+    if (!browserId) return;
+    if (!manualMode) {
+      browserMessage = '🖐 Toque primeiro em “Assumir controle”. Depois é só tocar na tela para clicar no site.';
+      renderBrowserCards();
+      take.focus();
+      return;
+    }
+    const rect = screen.getBoundingClientRect();
+    const viewport = browserStatus?.viewport || { width: 1280, height: 800 };
+    const x = Math.round((e.clientX - rect.left) / rect.width * viewport.width);
+    const y = Math.round((e.clientY - rect.top) / rect.height * viewport.height);
+    await browserAct({ type: 'click', x, y }, { manual: true });
+  });
+  showType.onclick = () => {
+    const showing = typeInput.type === 'text';
+    typeInput.type = showing ? 'password' : 'text';
+    showType.textContent = showing ? 'Mostrar' : 'Esconder';
+  };
+  const sendType = async ({ pressEnter = false } = {}) => {
+    const text = typeInput.value;
+    if (!browserId) { toast('Abra o navegador primeiro.'); return; }
+    if (!manualMode) {
+      browserMessage = '🖐 Toque em “Assumir controle” antes de digitar na página.';
+      renderBrowserCards();
+      take.focus();
+      return;
+    }
+    if (text) {
+      await browserAct({ type: 'type', text }, { manual: true });
+      typeInput.value = '';
+      typeInput.type = 'password';
+      showType.textContent = 'Mostrar';
+    }
+    if (pressEnter) await browserAct({ type: 'key', key: 'Enter' }, { manual: true });
+  };
+  typeForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    sendType();
+  });
+  typeInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      sendType({ pressEnter: true });
+    }
+  });
+  enterBtn.onclick = async () => {
+    if (!manualMode) {
+      browserMessage = '🖐 Toque em “Assumir controle” antes de apertar Enter na página.';
+      renderBrowserCards();
+      take.focus();
+      return;
+    }
+    await browserAct({ type: 'key', key: 'Enter' }, { manual: true });
+  };
+  scrollUp.onclick = () => {
+    if (!manualMode) { browserMessage = '🖐 Toque em “Assumir controle” para rolar a página.'; renderBrowserCards(); return; }
+    browserAct({ type: 'scroll', dy: -650 }, { manual: true });
+  };
+  scrollDownBtn.onclick = () => {
+    if (!manualMode) { browserMessage = '🖐 Toque em “Assumir controle” para rolar a página.'; renderBrowserCards(); return; }
+    browserAct({ type: 'scroll', dy: 650 }, { manual: true });
+  };
+  instructForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const instruction = instructInput.value.trim();
+    if (instruction) browserInstruct(instruction);
+  });
+
+  renderBrowserCard(card);
+  return card;
+}
+function renderBrowserCard(card) {
+  const r = card._refs;
+  if (!r) return;
+  const active = Boolean(browserId);
+  r.state.textContent = browserStateText();
+  if (document.activeElement !== r.urlInput) {
+    r.urlInput.value = browserStatus?.url && browserStatus.url !== 'about:blank'
+      ? browserStatus.url
+      : (lastBrowserUrl || r.urlInput.value || '');
+  }
+  r.screen.hidden = !active || !browserScreenshotUrl;
+  if (browserScreenshotUrl && r.screen.src !== browserScreenshotUrl) r.screen.src = browserScreenshotUrl;
+  r.screen.classList.toggle('manual', manualMode);
+  r.statusText.textContent = browserMessage || (active
+    ? (manualMode
+      ? '🖐 Você está no controle. Toque na tela para clicar; digite sua senha você mesmo, direto no site.'
+      : '🤖 A IA está no controle. Você pode assumir quando quiser.')
+    : 'Navegador desligado. Abra um endereço ou peça algo no chat.');
+  r.statusText.className = 'result browser-live-status' + (browserFailed ? ' err' : '');
+  r.open.hidden = active;
+  r.take.hidden = !active || manualMode;
+  r.give.hidden = !active || !manualMode;
+  r.retry.hidden = !browserFailed;
+  r.stop.hidden = !active;
+  for (const btn of [r.open, r.take, r.give, r.retry, r.stop]) btn.disabled = browserBusy;
+  r.typeForm.hidden = !active;
+  r.scrollRow.hidden = !active;
+  r.instructDetails.hidden = !active;
+  r.back.disabled = r.forward.disabled = r.reload.disabled = !active || browserBusy;
+  r.hint.textContent = active
+    ? (manualMode
+      ? 'Toque na imagem para clicar na página real. O campo “Digitar na página” fica oculto por padrão — bom para senha. Nunca mande senha no chat.'
+      : 'A tela atualiza sozinha. Para fazer login ou resolver captcha, toque em “Assumir controle”.')
+    : 'Com o token gratuito do Browserless salvo em Ajustes, o Chrome real abre aqui e na conversa, na mesma sessão.';
+  r.tabs.innerHTML = '';
+  for (const tab of browserStatus?.tabs || []) {
+    const btn = makeEl('button', 'web-link', (tab.active ? '● ' : '') + (tab.url || 'nova aba'));
+    btn.type = 'button';
+    btn.onclick = () => browserAct({ type: 'tab-switch', index: tab.index });
+    r.tabs.append(btn);
+  }
+}
+function renderBrowserCards() {
+  for (const card of browserCards) renderBrowserCard(card);
+}
+function mountChatBrowserCard(parent) {
+  if (!chatBrowserCard) chatBrowserCard = createBrowserCard('chat');
+  if (parent && chatBrowserCard.parentElement !== parent) parent.append(chatBrowserCard);
+  renderBrowserCards();
+  startBrowserPolling();
+  refreshBrowserMirror();
+  return chatBrowserCard;
+}
+function mountChatBrowserCardIfActive() {
+  if (!browserId) return;
+  const lastAssistant = [...$('#messages').querySelectorAll('.msg.assistant .bubble')].at(-1);
+  if (lastAssistant) mountChatBrowserCard(lastAssistant);
+}
+
+// A aba Sites mostra exatamente a mesma sessão/cartão do chat.
+$('#sitesBrowserCard').append(createBrowserCard('sites'));
+if (browserId) startBrowserPolling();
 
 /* ---------- Início ---------- */
 async function init() {

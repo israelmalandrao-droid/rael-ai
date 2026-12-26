@@ -1,4 +1,4 @@
-/* RAEL.AI v0.2 — visual mobile-first, conversa em primeiro lugar */
+/* RAEL.AI v0.3.1 — visual mobile-first, conversa em primeiro lugar */
 :root {
   --bg: #f7f7fb; --surface: #ffffff; --surface-2: #efeff6;
   --text: #17171f; --muted: #6b6b7d; --border: #e3e3ee;
@@ -342,4 +342,61 @@ details.card summary { font-weight: 700; color: inherit; }
   background: var(--warn-bg); border: 1px solid var(--border);
 }
 .confirm-box p { margin: 0 0 10px; line-height: 1.45; }
-.browser-screen { cursor: pointer; aspect-ratio: 1280 / 800; object-fit: contain; }
+.browser-screen { cursor: pointer; aspect-ratio: 430 / 932; object-fit: contain; }
+
+
+/* Cartão do navegador real espelhado: mesmo componente no chat e em Sites */
+.browser-live-card {
+  margin-top: 12px; padding: 12px; border: 2px solid var(--accent);
+  border-radius: 16px; background: var(--surface); color: var(--text);
+  box-shadow: var(--shadow); white-space: normal; text-align: left;
+}
+.msg .bubble .browser-live-card { margin-left: -4px; margin-right: -4px; }
+.browser-live-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: wrap; margin-bottom: 10px;
+}
+.browser-live-head strong { font-size: 1rem; }
+.browser-live-state {
+  font-size: .8rem; font-weight: 700; color: var(--accent);
+  background: var(--surface-2); border-radius: 999px; padding: 4px 10px;
+}
+.browser-url-form, .browser-type-form, .browser-instruct-form {
+  display: flex; gap: 7px; margin-bottom: 10px; align-items: stretch;
+}
+.browser-url-input, .browser-type-input, .browser-instruct-input {
+  flex: 1; min-width: 0; border: 1px solid var(--border); background: var(--bg);
+  border-radius: 12px; padding: 12px; font-size: .95rem; outline: none;
+}
+.browser-url-input:focus, .browser-type-input:focus, .browser-instruct-input:focus { border-color: var(--accent); }
+.browser-nav-btn { padding: 10px 12px; flex: none; }
+.browser-live-screen {
+  width: 100%; display: block; border: 1px solid var(--border);
+  border-radius: 14px; background: #fff; aspect-ratio: 430 / 932;
+  object-fit: contain; cursor: default; touch-action: manipulation;
+}
+.browser-live-screen.manual { cursor: pointer; outline: 3px solid #f59e0b; outline-offset: 1px; }
+.browser-live-status { margin: 10px 0; font-weight: 600; }
+.browser-live-actions {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px;
+}
+.browser-live-actions .btn { width: 100%; min-height: 52px; padding: 12px 10px; }
+.browser-live-actions .btn:only-child { grid-column: 1 / -1; }
+.browser-type-form .btn, .browser-instruct-form .btn { flex: none; padding: 11px 13px; }
+.browser-scroll-row { margin-bottom: 8px; }
+.browser-instruct { margin: 8px 0; }
+.browser-instruct summary { cursor: pointer; font-weight: 700; color: var(--accent); padding: 6px 0; }
+.browser-tabs { margin-top: 8px; }
+.browser-live-hint { margin: 8px 0 0; line-height: 1.4; }
+@media (max-width: 430px) {
+  .browser-live-card { padding: 10px; }
+  .browser-url-form { flex-wrap: wrap; }
+  .browser-url-input { order: 4; flex-basis: calc(100% - 86px); }
+  .browser-type-form { flex-wrap: wrap; }
+  .browser-type-input { flex-basis: 100%; }
+  .browser-type-form .btn { flex: 1; }
+}
+.msg.assistant:has(.browser-live-card) { width: 100%; }
+.msg.assistant .bubble:has(.browser-live-card) { width: 100%; max-width: 100%; }
+
+.browser-scroll-row { display: grid; grid-template-columns: 1fr 1fr; }
