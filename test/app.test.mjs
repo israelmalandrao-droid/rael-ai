@@ -9,13 +9,14 @@ process.env.RAEL_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'rael-test-'))
 process.env.RAEL_MASTER_KEY = 'chave-de-teste-nao-usar-em-producao';
 process.env.RAEL_ADMIN_TOKEN = 'token-admin-de-teste';
 process.env.RAEL_ALLOW_LOCAL_PROVIDER = '1'; // permite provedor fake local nos testes
+process.env.RAEL_FALLBACK_DELAY_MS = '0'; // sem espera entre tentativas nos testes
 
 const { createServer } = await import('../src/server.mjs');
 const { encryptSecret, decryptSecret } = await import('../src/store.mjs');
 const { generateSite, generateAndroid } = await import('../src/generators.mjs');
 const { makeZip } = await import('../src/zip.mjs');
 const { assertSafeUrl } = await import('../src/browser.mjs');
-const { pickFlashModel, friendlyError } = await import('../src/providers.mjs');
+const { pickFlashModel, friendlyError, fallbackChain } = await import('../src/providers.mjs');
 
 const server = createServer();
 await new Promise(r => server.listen(0, r));
@@ -35,6 +36,8 @@ const apiPublic = async (p, opts = {}) => {
 test.after(() => server.close());
 
 /* ---------- Provedores fake locais (sem chave real) ---------- */
+// Modelos que o fake deve recusar: Map modelo -> status HTTP (503, 429…)
+const geminiBusy = new Map();
 function fakeGemini() {
   const srv = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
@@ -45,7 +48,10 @@ function fakeGemini() {
     if (url.pathname === '/v1beta/models') {
       return json(200, { models: [
         { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+        { name: 'models/gemini-3.6-flash', supportedGenerationMethods: ['generateContent'] },
         { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+        { name: 'models/gemini-3.1-flash-lite', supportedGenerationMethods: ['generateContent'] },
+        { name: 'models/gemini-2.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
         { name: 'models/gemini-embedding-1', supportedGenerationMethods: ['embedContent'] },
       ] });
     }
@@ -54,6 +60,10 @@ function fakeGemini() {
       const model = decodeURIComponent(m[1]);
       if (model === 'gemini-2.0-flash') {
         return json(404, { error: { message: `models/${model} is not found for API version v1beta` } });
+      }
+      if (geminiBusy.has(model)) {
+        const status = geminiBusy.get(model);
+        return json(status, { error: { message: status === 429 ? 'Resource has been exhausted (quota).' : 'The model is overloaded. Please try again later.' } });
       }
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Olá, Israel! ' }] } }] })}\n\n`);
@@ -106,11 +116,11 @@ async function chatPublic(payload) {
 
 /* ---------- Testes ---------- */
 
-test('health responde v0.2 com BYOK', async () => {
+test('health responde v0.2.1 com BYOK', async () => {
   const { status, body } = await apiPublic('/api/health');
   assert.equal(status, 200);
   assert.equal(body.ok, true);
-  assert.equal(body.version, '0.2.0');
+  assert.equal(body.version, '0.2.1');
   assert.equal(body.byok, true);
 });
 
@@ -162,7 +172,7 @@ test('teste BYOK com modelo antigo sugere Flash disponível', async () => {
   assert.equal(status, 200);
   assert.equal(body.modelAvailable, false);
   assert.equal(body.suggestedModel, 'gemini-3.8-flash');
-  assert.match(body.note, /Troquei para gemini-3\.8-flash/);
+  assert.match(body.note, /troquei para gemini-3\.8-flash/);
 });
 
 test('teste BYOK com chave inválida dá erro compreensível', async () => {
@@ -192,6 +202,90 @@ test('chat BYOK com modelo antigo troca sozinho para Flash e avisa', async () =>
   assert.match(text, /Olá, Israel!/);
   assert.match(text, /"fellBackFrom":"gemini-2\.0-flash"/);
   assert.match(text, /"modelUsed":"gemini-3\.8-flash"/);
+});
+
+test('fallbackChain monta a cadeia Gemini sem repetir o escolhido', () => {
+  assert.deepEqual(
+    fallbackChain({ type: 'gemini', model: 'gemini-3.8-flash' }),
+    ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'],
+  );
+  assert.equal(fallbackChain({ type: 'gemini', model: 'gemini-3.5-flash-lite' })[0], 'gemini-3.5-flash-lite');
+  assert.ok(!fallbackChain({ type: 'gemini', model: 'gemini-3.5-flash-lite' }).slice(1).includes('gemini-3.5-flash-lite'));
+});
+
+test('chat: modelo 503 sobrecarregado cai para o próximo e avisa', async () => {
+  geminiBusy.set('gemini-3.8-flash', 503);
+  try {
+    const { text } = await chatPublic({
+      messages: [{ role: 'user', content: 'Oi' }],
+      byok: byokGemini('gemini-3.8-flash'),
+    });
+    assert.match(text, /sobrecarregado agora\. Tentando com gemini-3\.6-flash/);
+    assert.match(text, /Olá, Israel!/);
+    assert.match(text, /Respondendo com gemini-3\.6-flash\./);
+    assert.match(text, /"fellBackFrom":"gemini-3\.8-flash"/);
+    assert.match(text, /"modelUsed":"gemini-3\.6-flash"/);
+    assert.match(text, /"fallbackReason":"busy"/);
+    assert.doesNotMatch(text, /event: error/);
+  } finally { geminiBusy.clear(); }
+});
+
+test('chat: 429 (limite gratuito) também cai para o próximo modelo', async () => {
+  geminiBusy.set('gemini-3.8-flash', 429);
+  geminiBusy.set('gemini-3.6-flash', 503);
+  try {
+    const { text } = await chatPublic({
+      messages: [{ role: 'user', content: 'Oi' }],
+      byok: byokGemini('gemini-3.8-flash'),
+    });
+    assert.match(text, /Respondendo com gemini-3\.5-flash-lite\./);
+    assert.match(text, /"modelUsed":"gemini-3\.5-flash-lite"/);
+    assert.doesNotMatch(text, /event: error/);
+  } finally { geminiBusy.clear(); }
+});
+
+test('chat: todos os modelos 503 gera erro amigável com tentar de novo', async () => {
+  for (const m of ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite']) {
+    geminiBusy.set(m, 503);
+  }
+  try {
+    const { text } = await chatPublic({
+      messages: [{ role: 'user', content: 'Oi' }],
+      byok: byokGemini('gemini-3.8-flash'),
+    });
+    assert.match(text, /event: error/);
+    assert.match(text, /sobrecarregados neste momento — tentei 5 modelos/);
+    assert.match(text, /Tentar de novo/);
+    assert.match(text, /"code":"all_models_busy"/);
+  } finally { geminiBusy.clear(); }
+});
+
+test('teste de chave: modelo 503 troca sozinho e devolve o que respondeu', async () => {
+  geminiBusy.set('gemini-3.8-flash', 503);
+  try {
+    const { status, body } = await apiPublic('/api/byok/test', {
+      method: 'POST', body: JSON.stringify({ byok: byokGemini('gemini-3.8-flash') }),
+    });
+    assert.equal(status, 200);
+    assert.equal(body.ok, true);
+    assert.equal(body.suggestedModel, 'gemini-3.6-flash');
+    assert.match(body.note, /sobrecarregado.*troquei para gemini-3\.6-flash/);
+  } finally { geminiBusy.clear(); }
+});
+
+test('teste de chave: todos ocupados salva mesmo assim e avisa', async () => {
+  for (const m of ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite']) {
+    geminiBusy.set(m, 503);
+  }
+  try {
+    const { status, body } = await apiPublic('/api/byok/test', {
+      method: 'POST', body: JSON.stringify({ byok: byokGemini('gemini-3.8-flash') }),
+    });
+    assert.equal(status, 200);
+    assert.equal(body.ok, true);
+    assert.equal(body.busy, true);
+    assert.match(body.note, /Chave válida e salva/);
+  } finally { geminiBusy.clear(); }
 });
 
 test('chat BYOK compatível OpenAI sem token', async () => {
@@ -265,7 +359,7 @@ test('zip válido e URLs perigosas bloqueadas', () => {
   assert.equal(assertSafeUrl('https://example.com'), 'https://example.com/');
 });
 
-test('interface v0.2 servida sem cache', async () => {
+test('interface servida sem cache', async () => {
   const res = await fetch(base + '/');
   assert.equal(res.status, 200);
   assert.match(res.headers.get('cache-control') || '', /no-cache/);
