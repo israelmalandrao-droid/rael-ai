@@ -291,3 +291,7 @@ npm run browser:install  # opcional: Playwright + Chromium
 ## v0.3.1 — espelhamento e controle no chat
 
 Correção a partir de teste real no celular (pedido de entrar no Instagram): sessão gratuita fechava com erro técnico cru e não havia espelhamento nem botão de assumir controle visível. Agora o cartão do navegador ao vivo aparece na conversa e na aba Sites (mesma sessão), a sessão é recuperada automaticamente restaurando cookies/URL em memória, erros são em pt-BR simples e login só é pedido quando detectado na página real. 44/44 testes.
+
+## v0.3.2 — clicar, arrastar e digitar no espelhamento
+
+Correção a partir do relato real no celular (“dá pra assumir o navegador, só não dá pra clicar dentro, arrastar ou digitar”). Causas: só havia evento `click`, sem gesto de arrasto, e a digitação só era enviada ao apertar o botão. Agora o cartão usa Pointer Events (com reserva para toque), mapeia coordenadas considerando tamanho natural do screenshot, `object-fit: contain`, bordas e escala; toque curto clica com marcador/ondinha, arrasto vira rolagem remota suave com `touch-action: none`, e a digitação é enviada em tempo real por diferença de texto (acentos, apagar e Enter), exigindo campo editável focado na página real. Senha continua oculta por padrão e fora de chat/log/disco. Screenshot mobile 390×844 conferido com página fake de login: tela espelhada legível, dica “toque = clicar · arraste = rolar”, campo de digitar e botões Mostrar/Apagar/Digitar agora/Enter visíveis. `npm test`: 47/47 passando.

@@ -172,3 +172,9 @@ Dockerfile         backend + Chromium para container/VM
 - Sessão gratuita que fecha é recuperada automaticamente (cookies e URL restaurados em memória), sem erro técnico em inglês.
 - Login/captcha só pede controle manual quando detectado na página real, com a tela já visível.
 - 44/44 testes passando.
+
+## v0.3.2
+
+- Controle manual do navegador espelhado corrigido para celular: toque curto clica no ponto certo (com marcador visual), arrastar o dedo rola a página remota sem rolar a RAEL.AI junto, e tocar num campo seleciona o campo para digitar.
+- Digitação em tempo real pelo campo “Digitar na página” (oculto por padrão, bom para senha), com acentos, botão **⌫ Apagar** e **Enter ⏎**. Se nenhum campo estiver selecionado, ela avisa para tocar primeiro no campo da página.
+- 47/47 testes passando.
