@@ -293,6 +293,59 @@ async function snapshot(s, { force = false } = {}) {
   }
 }
 
+function clampNumber(value, min, max, fallback = 0) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function actualViewport(s) {
+  try {
+    const size = s.page?.viewportSize?.();
+    if (size?.width > 0 && size?.height > 0) {
+      return { width: Math.round(size.width), height: Math.round(size.height) };
+    }
+  } catch { /* usa o viewport padrão */ }
+  return VIEWPORT;
+}
+
+/** Campo editável focado na página real (para digitação manual segura). */
+async function focusedField(s) {
+  try {
+    const info = await s.page.evaluate((marker) => {
+      if (!marker?.raelFocused) return null;
+      const el = document.activeElement;
+      if (!el || el === document.body || el === document.documentElement) {
+        return { focused: false, editable: false, password: false, tag: '', type: '' };
+      }
+      const tag = String(el.tagName || '').toLowerCase();
+      const type = String(el.getAttribute?.('type') || tag).toLowerCase();
+      const editable = el.isContentEditable
+        || tag === 'textarea'
+        || tag === 'select'
+        || (tag === 'input' && !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color'].includes(type));
+      return {
+        focused: true,
+        editable: Boolean(editable),
+        password: type === 'password',
+        tag,
+        type,
+      };
+    }, { raelFocused: true });
+    if (!info || typeof info !== 'object') return { focused: false, editable: false, password: false, tag: '', type: '' };
+    return {
+      focused: Boolean(info.focused),
+      editable: Boolean(info.editable),
+      password: Boolean(info.password),
+      tag: String(info.tag || ''),
+      type: String(info.type || ''),
+    };
+  } catch (e) {
+    if (isClosedError(e)) throw e;
+    return { focused: false, editable: false, password: false, tag: '', type: '', unknown: true };
+  }
+}
+
 function publicStatus(s) {
   const now = Date.now();
   const remoteExpiresAt = s.remote ? s.connectedAt + REMOTE_SESSION_MS : null;
@@ -316,7 +369,7 @@ function publicStatus(s) {
     title: s._title || '',
     tabs,
     history: s.history.slice(-50),
-    viewport: VIEWPORT,
+    viewport: actualViewport(s),
     notice: s.notice || '',
     noticeAt: s.noticeAt || null,
     recoveryCount: s.recoveryCount || 0,
@@ -606,21 +659,62 @@ export function detectBlockers(observation) {
 }
 
 const RETRYABLE_ACTIONS = new Set(['move', 'scroll', 'back', 'forward', 'reload', 'tab-switch']);
+const ALLOWED_KEYS = new Set([
+  'Enter', 'Backspace', 'Delete', 'Tab', 'Escape', 'Space',
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+  'Home', 'End', 'PageUp', 'PageDown',
+]);
 
 export async function act(id, action, manual = false) {
   const s = get(id);
   guard(s, manual);
   const type = String(action?.type || '');
+  let actionResult = null;
+  const viewport = actualViewport(s);
+  const point = () => ({
+    x: Math.round(clampNumber(action?.x, 0, Math.max(0, viewport.width - 1), 0)),
+    y: Math.round(clampNumber(action?.y, 0, Math.max(0, viewport.height - 1), 0)),
+  });
+  const requireFocused = async () => {
+    if (!action?.requireFocused) return null;
+    const info = await focusedField(s);
+    if (!info.editable) {
+      throw new BrowserError('Toque primeiro no campo da página para digitar.', {
+        code: 'no_focused_field', sessionId: s.id, retryUrl: s.lastUrl,
+      });
+    }
+    return info;
+  };
+
   const run = async () => {
     const p = s.page;
     switch (type) {
-      case 'click':
+      case 'click': {
         if (action.index !== undefined && action.index !== null) {
           await p.locator(`[data-rael-index="${Number(action.index)}"]`).first().click({ timeout: 10000 });
-        } else if (action.selector) await p.click(action.selector, { timeout: 10000 });
-        else await p.mouse.click(action.x, action.y, { button: action.button || 'left' });
+        } else if (action.selector) {
+          await p.click(action.selector, { timeout: 10000 });
+        } else {
+          const { x, y } = point();
+          // Toque de celular vira clique real no ponto exato da página remota.
+          if (typeof p.touchscreen?.tap === 'function' && manual) {
+            await p.touchscreen.tap(x, y).catch(async () => {
+              await p.mouse.click(x, y, { button: 'left' });
+            });
+          } else {
+            await p.mouse.click(x, y, { button: action.button || 'left' });
+          }
+          actionResult = { clicked: { x, y } };
+        }
+        await p.waitForTimeout?.(90).catch(() => {});
+        actionResult = { ...(actionResult || {}), focused: await focusedField(s).catch(() => null) };
         break;
-      case 'move': await p.mouse.move(action.x, action.y); break;
+      }
+      case 'move': {
+        const { x, y } = point();
+        await p.mouse.move(x, y);
+        break;
+      }
       case 'fill': {
         const isPassword = await p.evaluate((idx) => {
           const el = document.querySelector(`[data-rael-index="${idx}"]`);
@@ -632,14 +726,47 @@ export async function act(id, action, manual = false) {
           });
         }
         await p.locator(`[data-rael-index="${Number(action.index)}"]`).first().fill(String(action.text ?? ''), { timeout: 10000 });
+        actionResult = { focused: await focusedField(s).catch(() => null) };
         break;
       }
-      case 'type':
-        if (action.selector) await p.fill(action.selector, action.text ?? '');
-        else await p.keyboard.type(action.text ?? '');
+      case 'type': {
+        const text = String(action.text ?? '').slice(0, 2000);
+        if (action.selector) {
+          await p.fill(action.selector, text);
+        } else {
+          await requireFocused();
+          if (text) {
+            // insertText preserva acentos e é rápido; type é o reserva.
+            if (typeof p.keyboard.insertText === 'function') await p.keyboard.insertText(text);
+            else await p.keyboard.type(text);
+          }
+        }
+        actionResult = { focused: await focusedField(s).catch(() => null) };
         break;
-      case 'key': await p.keyboard.press(action.key); break;
-      case 'scroll': await p.mouse.wheel(0, action.dy ?? 600); break;
+      }
+      case 'key': {
+        const key = String(action.key || '');
+        if (!ALLOWED_KEYS.has(key)) {
+          throw new BrowserError('Essa tecla não está liberada no navegador espelhado.', {
+            code: 'key_not_allowed', sessionId: s.id, retryUrl: s.lastUrl,
+          });
+        }
+        if (['Backspace', 'Delete', 'Enter'].includes(key)) await requireFocused();
+        await p.keyboard.press(key);
+        actionResult = { focused: await focusedField(s).catch(() => null) };
+        break;
+      }
+      case 'scroll': {
+        const dx = Math.round(clampNumber(action.dx, -3000, 3000, 0));
+        const dy = Math.round(clampNumber(action.dy, -3000, 3000, 600));
+        if (Number.isFinite(Number(action.x)) && Number.isFinite(Number(action.y))) {
+          const { x, y } = point();
+          await p.mouse.move(x, y).catch(() => {});
+        }
+        await p.mouse.wheel(dx, dy);
+        actionResult = { scrolled: { dx, dy } };
+        break;
+      }
       case 'back': await p.goBack({ waitUntil: 'domcontentloaded' }).catch(() => {}); break;
       case 'forward': await p.goForward({ waitUntil: 'domcontentloaded' }).catch(() => {}); break;
       case 'reload': await p.reload({ waitUntil: 'domcontentloaded' }); break;
@@ -668,18 +795,20 @@ export async function act(id, action, manual = false) {
     actionLabel: `ação ${type || 'desconhecida'}`,
   });
 
-  // Espera/título são só acabamento: se a sessão fechar aqui, a ação já
-  // aconteceu; recupera sem repetir e sem transformar em erro para o Israel.
+  // Acabamento rápido: toque/digitação/rolagem não podem esperar 350 ms nem
+  // gravar snapshot a cada tecla, senão o controle manual parece travado.
+  const fastManual = manual && ['click', 'type', 'key', 'scroll', 'move'].includes(type);
   try {
-    await s.page.waitForTimeout(350);
-    s._title = await s.page.title();
+    if (!fastManual) await s.page.waitForTimeout(250);
+    else if (type === 'click') await s.page.waitForTimeout(60);
+    s._title = await s.page.title().catch(() => s._title || '');
   } catch (e) {
     if (isClosedError(e)) await recoverSession(s.id).catch(() => {});
   }
   rememberPage(s);
   log(s, `${manual ? 'manual' : 'ia'}: ${type}`, action?.url || action?.key || '');
-  await snapshot(s, { force: true });
-  return publicStatus(s);
+  await snapshot(s, { force: !fastManual });
+  return { ...publicStatus(s), ...(actionResult ? { actionResult } : {}) };
 }
 
 export function setMode(id, mode) {

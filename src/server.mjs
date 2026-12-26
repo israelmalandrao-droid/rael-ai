@@ -15,7 +15,7 @@ import {
   createWebSession, getWebSession, endWebSession,
 } from './web.mjs';
 
-export const VERSION = '0.3.1';
+export const VERSION = '0.3.2';
 
 /** Exceção anti-SSRF só para testes locais (loopback) — nunca em produção. */
 const allowLocalWeb = () =>
