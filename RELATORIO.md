@@ -1,3 +1,84 @@
+# RAEL.AI — Relatório v0.3.0 (26/12/2026)
+
+## Acesso real a sites + navegador real (pedidos do Israel)
+
+O Israel relatou: “A ia disse que não consegue acessar sites externos nem
+login ajuste isso” e depois ampliou: “Faça ela acessar qualquer site fazer
+login e tudo oque eu pedir pra fazer no site”. A v0.3.0 entrega:
+
+### 1) Ler sites públicos no chat
+Colar uma URL (ou “abra/leia/resuma exemplo.com”) faz o servidor buscar a
+página, extrair título/descrição/texto legível (sem scripts, estilos, menus
+repetidos; limite de tamanho) e o modelo responde com base no conteúdo,
+citando a fonte. No chat aparecem “Abrindo site…” e cartão de fontes. Página
+que bloqueia robôs, exige JavaScript ou login: aviso claro + próximo passo.
+
+### 2) Pesquisar na web no chat
+“Pesquise na web…” usa buscadores públicos sem chave (DuckDuckGo HTML/Lite e
+Bing, nessa ordem), traz título/link/trecho, abre as 2 páginas mais relevantes
+e responde citando as fontes. Se a busca falhar, erro honesto sem inventar.
+
+### 3) Login simples por formulário (aba Sites)
+Leitor com URL, voltar/avançar/recarregar, título/texto/links clicáveis.
+Formulário de login detectado é mostrado para o próprio Israel preencher; o
+servidor envia ao site (incl. campos ocultos/CSRF) e guarda **só os cookies de
+sessão em memória por ~30 min** (senha nunca gravada, nem em disco/log;
+botão “Encerrar sessão do site”). Próximas páginas daquele site — inclusive
+no chat, com a mesma sessão — abrem logadas.
+
+### 4) Navegador real remoto (Browserless) + agente
+Formato confirmado na documentação oficial do Browserless (dez/2026):
+`chromium.connectOverCDP('wss://production-sfo.browserless.io?token=…')`,
+contexto padrão `browser.contexts()[0]`, `playwright-core`. Token gratuito
+sem cartão (1.000 units/mês, sessões ~2 min) colado em **Ajustes → Navegador
+real**, salvo só no aparelho e enviado ao servidor só para abrir a sessão.
+Tela ao vivo por screenshots, barra de URL, voltar/avançar/recarregar, abas,
+encerrar. **Controle manual:** tocar na imagem clica nas coordenadas reais,
+digitar + Enter, rolar — login/captcha/2FA feitos pelo Israel na página real.
+**Agente no chat:** loop observar→agir decidido pelo modelo BYOK (máx. 12
+passos, progresso no chat), confirmação explícita na tela antes de ação
+sensível (comprar/pagar/enviar/apagar/publicar/transferir), pausa pedindo
+takeover em login/captcha, nunca preenche senha nem contorna captcha/2FA/
+paywall.
+
+### 5) Segurança e limites honestos
+Anti-SSRF: só HTTP/HTTPS público; localhost, IPs privados/link-local,
+metadados de nuvem e redirects para dentro bloqueados; IP validado fixado na
+conexão (anti DNS-rebinding); limite 2 MB, timeout, User-Agent identificável,
+rate limit por IP/rota, sem token de admin (BYOK + token Browserless do
+usuário). Conteúdo de página = dado não confiável no prompt. System prompt
+atualizado: ela consegue ler/pesquisar/agir e nunca mais diz genericamente
+que não acessa sites; limites (cota/sessões curtas do plano gratuito, sites
+que bloqueiam automação, login social/banco pode recusar) ditos na UI e no
+prompt.
+
+**Testes:** `npm test` **39/39** (11 novos, sem rede/chave/token reais): site
+fake local (extração, leitor, login/captcha detectados), SSRF bloqueado
+(privado/metadados/localhost/redirect interno), chat com URL citando fonte e
+prompt anti-injeção, busca parseando HTML fake e abrindo páginas, login por
+formulário com cookie + área protegida + senha ausente de resposta/banco,
+Playwright fake (sessão Browserless com endpoint/token, screenshot, clique
+manual por coordenada, digitação, rolagem), agente com modelo fake
+(preencher/Enter/concluir com fonte), confirmação antes de “Comprar agora”
+(recusada = nenhum clique; aprovada = clica), pausa em tela de login com
+takeover. Servidor local: `/api/health` → `version: 0.3.0, byok: true,
+web: true`; home 200; screenshot mobile 390×844 da aba Sites conferido, sem
+erros JS. **Não testado com token real do Browserless nem chave real** (por
+design) e nada foi publicado nesta etapa.
+
+**O que o Israel precisa fazer para ativar o navegador real:** criar conta
+gratuita sem cartão em browserless.io/sign-up, copiar o token do painel e
+colar em **Ajustes → Navegador real** na RAEL.AI. Leitor/pesquisa/login
+simples funcionam sem isso.
+
+**Arquivos alterados em relação à v0.2.2:** `src/web.mjs` (novo),
+`src/agent.mjs` (novo), `src/browser.mjs`, `src/server.mjs`,
+`src/providers.mjs`, `public/index.html`, `public/app.js`,
+`public/styles.css`, `test/app.test.mjs`, `package.json`, `README.md`,
+`RELATORIO.md`.
+
+---
+
 # RAEL.AI — Relatório v0.2.2 (26/12/2026)
 
 ## Velocidade e identidade (print do Israel: “Tá muito lento pra responder”)

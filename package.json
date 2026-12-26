@@ -1,5 +1,5 @@
 {
-  "description": "RAEL.AI — plataforma de IA com chat multi-provedor, navegador remoto, construtor de sites e gerador de projetos Android.",
+  "description": "RAEL.AI — plataforma de IA com chat multi-provedor, acesso real a sites (ler, pesquisar, login simples), construtor de sites e gerador de projetos Android.",
   "engines": {
     "node": ">=20"
   },
@@ -15,5 +15,5 @@
     "test": "node --test test/*.test.mjs"
   },
   "type": "module",
-  "version": "0.2.2"
+  "version": "0.3.0"
 }

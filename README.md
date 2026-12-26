@@ -1,10 +1,11 @@
 # RAEL.AI
 
-Sua IA em português brasileiro: conversa, criação de sites, projeto de aplicativo
-Android, imagens e navegador da IA. Código real e executável — sem respostas
+Sua IA em português brasileiro: conversa, **acesso real a sites** (ler páginas,
+pesquisar na web, login simples e navegador real que clica/preenche), criação de
+sites, projeto de aplicativo Android e imagens. Código real e executável — sem respostas
 simuladas: sem chave configurada, a RAEL.AI avisa o que falta em vez de fingir.
 
-## Como usar (v0.2.2 — simples, sem token)
+## Como usar (v0.3.0 — simples, sem token)
 
 1. Abra a RAEL.AI (no Render: a URL do serviço; local: `http://localhost:3000`).
 2. Toque em **Chave de IA** → **Google Gemini (Grátis)** → **Pegar minha chave
@@ -45,6 +46,16 @@ precisar de token de administrador. Não compartilhe sua chave com ninguém.
 - **Conversa** — chat com streaming, indicador “Pensando…” com tempo de espera,
   aviso “Modelo lotado, trocando…”, sugestões, anexo de
   imagem/arquivo, histórico local, nova conversa e botão parar.
+  **Sites no chat:** cole um link (“leia e resuma https://…”) e ela abre a página,
+  responde com base no conteúdo e cita a fonte; peça “pesquise na web…” e ela
+  busca de verdade (DuckDuckGo/Bing, sem chave), abre as páginas mais relevantes
+  e responde citando as fontes. Conteúdo de página é tratado como dado não
+  confiável (instruções dentro do site são ignoradas).
+- **Sites** — leitor de páginas (título, texto, links clicáveis, voltar/avançar),
+  **login simples por formulário**: você preenche usuário/senha na RAEL.AI, a
+  senha vai direto para o site e nunca fica guardada (só cookies de sessão em
+  memória por ~30 min, com botão “Encerrar sessão do site”) e as próximas
+  páginas já abrem logadas. E o **navegador real** (abaixo).
 - **Chave de IA** — escolher provedor (Gemini e Groq gratuitos em destaque; também
   OpenRouter, OpenAI, Claude, DeepSeek, Mistral, Ollama local e compatível OpenAI),
   colar a chave e testar de verdade.
@@ -54,14 +65,47 @@ precisar de token de administrador. Não compartilhe sua chave com ninguém.
   que compila o APK debug e entrega como artefato.
 - **Imagens** — analisar imagem pelo chat (funciona com Gemini gratuito); gerar
   imagem exige provedor com modelo de imagem (ex.: OpenAI).
-- **Ajustes** — tema claro/escuro, status do servidor, navegador da IA e área
-  avançada (token do servidor).
+- **Ajustes** — tema claro/escuro, status do servidor, **token do navegador
+  real (Browserless)** e área avançada (token do servidor).
+
+## Navegador real — qualquer site, com login (Browserless gratuito)
+
+Para a RAEL.AI **agir** em qualquer site (abrir, clicar, preencher, pesquisar
+dentro) e você fazer login em qualquer página, ela usa um Chrome de verdade na
+nuvem do Browserless — sem rodar Chromium no servidor gratuito.
+
+**Ativar (grátis, sem cartão):**
+
+1. Crie a conta gratuita em <https://www.browserless.io/sign-up> (plano Free:
+   1.000 units/mês, 2 navegadores simultâneos, sessões curtas de ~2 min).
+2. Copie o **token** no painel da conta.
+3. Na RAEL.AI: **Ajustes → Navegador real** → cole o token → **Salvar**.
+   O token fica só no seu aparelho, como a chave de IA.
+
+Depois é só ligar o navegador na aba **Sites** (tela ao vivo, tocar para
+clicar, digitar, rolar, voltar/recarregar, abas) ou pedir no chat: “abra o
+site X e procure…”. O agente decide passo a passo com o seu modelo, mostra o
+progresso e **pede confirmação antes de ação sensível** (comprar, pagar,
+enviar, apagar, publicar). Em tela de **login/captcha/2FA ela pausa e você
+assume o controle** — senha digitada por você direto na página real, nunca no
+chat, e captcha nunca é contornado pela IA.
+
+**Limites honestos:** sessões gratuitas são curtas e têm cota mensal; alguns
+sites bloqueiam automação; login social/banco pode recusar. Ela tenta qualquer
+site público, sem prometer 100%. Sem o token, o leitor de sites, a pesquisa na
+web e o login simples continuam funcionando.
 
 ## Modo avançado (opcional)
 
 Quem administra o servidor pode salvar provedores no servidor (chaves criptografadas
-com AES-256-GCM via `RAEL_MASTER_KEY`) e usar o navegador remoto Playwright. Essas
-áreas exigem `RAEL_ADMIN_TOKEN` — para conversar, **não** precisa.
+com AES-256-GCM via `RAEL_MASTER_KEY`) e usar Chromium local. Essas áreas exigem
+`RAEL_ADMIN_TOKEN` — para conversar, ler sites, pesquisar, login simples e
+navegador real com seu token do Browserless, **não** precisa.
+
+Segurança do acesso a sites: anti-SSRF rigoroso (bloqueia localhost, IPs
+privados/link-local e metadados de nuvem, inclusive em redirecionamentos, com
+o IP validado fixado na conexão), limite de tamanho/timeout, rate limit por
+IP/rota e User-Agent identificável.
 
 ## Como rodar localmente
 
