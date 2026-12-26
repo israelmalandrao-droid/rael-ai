@@ -138,11 +138,11 @@ async function chatPublic(payload) {
 
 /* ---------- Testes ---------- */
 
-test('health responde v0.3.0 com BYOK e acesso a sites', async () => {
+test('health responde v0.3.1 com BYOK e acesso a sites', async () => {
   const { status, body } = await apiPublic('/api/health');
   assert.equal(status, 200);
   assert.equal(body.ok, true);
-  assert.equal(body.version, '0.3.0');
+  assert.equal(body.version, '0.3.1');
   assert.equal(body.byok, true);
   assert.equal(body.web, true);
 });
@@ -696,50 +696,112 @@ test('identidade inclui acesso a sites, pesquisa e login manual', () => {
 
 /* ---------- Playwright fake (Browserless sem token real) ---------- */
 function fakePlaywright() {
-  const calls = { endpoints: [], clicks: [], fills: [], types: [], keys: [], wheels: [], gotos: [] };
+  const calls = {
+    endpoints: [], clicks: [], fills: [], types: [], keys: [], wheels: [], gotos: [],
+    addedCookies: [], initScripts: [], contextsCreated: [],
+  };
   const state = {
     url: 'about:blank', title: '',
-    observation: { title: 'Loja Fake', text: 'Loja fake com fone bluetooth por R$ 199.', elements: [], hasPasswordField: false, captcha: false },
-  };
-  const page = {
-    url: () => state.url,
-    title: async () => state.title,
-    goto: async (url) => { calls.gotos.push(url); state.url = url; state.title = 'Loja Fake'; },
-    screenshot: async () => Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
-    setViewportSize: async () => {},
-    waitForTimeout: async () => {},
-    bringToFront: async () => {},
-    close: async () => {},
-    goBack: async () => {}, goForward: async () => {}, reload: async () => {},
-    evaluate: async (fn, arg) => {
-      if (arg !== undefined) {
-        const el = state.observation.elements.find(e => e.index === Number(arg));
-        return Boolean(el?.password);
-      }
-      return { ...state.observation, elements: state.observation.elements.map(e => ({ ...e })) };
+    cookies: [{ name: 'sessao', value: 'cookie-fake', domain: 'www.instagram.com', path: '/' }],
+    failNextConnect: false,
+    connections: [],
+    observation: {
+      title: 'Loja Fake', text: 'Loja fake com fone bluetooth por R$ 199.',
+      elements: [], hasPasswordField: false, loginDetected: false, captcha: false, verification: false,
     },
-    locator: (selector) => ({
-      first: () => ({
-        click: async () => { calls.clicks.push(selector); },
-        fill: async (text) => { calls.fills.push({ selector, text }); },
+  };
+  const closedError = () => new Error('page.evaluate: Target page, context or browser has been closed');
+  function makeBrowser() {
+    const conn = { closed: false };
+    state.connections.push(conn);
+    const assertOpen = () => { if (conn.closed) throw closedError(); };
+    const page = {
+      url: () => state.url,
+      isClosed: () => conn.closed,
+      title: async () => { assertOpen(); return state.title; },
+      goto: async (url) => {
+        assertOpen();
+        calls.gotos.push(url);
+        state.url = url;
+        state.title = state.observation.title || 'Página fake';
+      },
+      screenshot: async () => { assertOpen(); return Buffer.from([0xff, 0xd8, 0xff, 0xd9]); },
+      setViewportSize: async () => { assertOpen(); },
+      waitForTimeout: async () => { assertOpen(); },
+      bringToFront: async () => { assertOpen(); },
+      close: async () => { conn.closed = true; },
+      goBack: async () => { assertOpen(); },
+      goForward: async () => { assertOpen(); },
+      reload: async () => { assertOpen(); },
+      evaluate: async (fn, arg) => {
+        assertOpen();
+        if (arg !== undefined) {
+          const el = state.observation.elements.find(e => e.index === Number(arg));
+          return Boolean(el?.password);
+        }
+        return { ...state.observation, elements: state.observation.elements.map(e => ({ ...e })) };
+      },
+      locator: (selector) => ({
+        first: () => ({
+          click: async () => { assertOpen(); calls.clicks.push(selector); },
+          fill: async (text) => { assertOpen(); calls.fills.push({ selector, text }); },
+        }),
       }),
-    }),
-    mouse: {
-      click: async (x, y) => { calls.clicks.push({ x, y }); },
-      move: async () => {},
-      wheel: async (x, y) => { calls.wheels.push(y); },
-    },
-    keyboard: {
-      type: async (text) => { calls.types.push(text); },
-      press: async (key) => { calls.keys.push(key); },
-    },
-  };
-  const context = { pages: () => [page], newPage: async () => page };
-  const browser = { contexts: () => [context], newContext: async () => context, close: async () => {} };
+      mouse: {
+        click: async (x, y) => { assertOpen(); calls.clicks.push({ x, y }); },
+        move: async () => { assertOpen(); },
+        wheel: async (x, y) => { assertOpen(); calls.wheels.push(y); },
+      },
+      keyboard: {
+        type: async (text) => { assertOpen(); calls.types.push(text); },
+        press: async (key) => { assertOpen(); calls.keys.push(key); },
+      },
+    };
+    const context = {
+      pages: () => [page],
+      newPage: async () => { assertOpen(); return page; },
+      storageState: async () => {
+        assertOpen();
+        return {
+          cookies: state.cookies.map(c => ({ ...c })),
+          origins: [{ origin: 'https://www.instagram.com', localStorage: [{ name: 'rael-fake', value: '1' }] }],
+        };
+      },
+      cookies: async () => { assertOpen(); return state.cookies.map(c => ({ ...c })); },
+      addCookies: async (cookies) => {
+        assertOpen();
+        calls.addedCookies.push(cookies.map(c => ({ ...c })));
+        state.cookies = cookies.map(c => ({ ...c }));
+      },
+      addInitScript: async (fn, arg) => { assertOpen(); calls.initScripts.push(arg); },
+    };
+    return {
+      contexts: () => [context],
+      newContext: async (opts = {}) => {
+        assertOpen();
+        calls.contextsCreated.push(opts);
+        if (opts.storageState?.cookies) await context.addCookies(opts.storageState.cookies);
+        return context;
+      },
+      isConnected: () => !conn.closed,
+      close: async () => { conn.closed = true; },
+    };
+  }
   return {
     calls, state,
+    closeCurrent() {
+      const conn = state.connections.at(-1);
+      if (conn) conn.closed = true;
+    },
     chromium: {
-      connectOverCDP: async (endpoint) => { calls.endpoints.push(endpoint); return browser; },
+      connectOverCDP: async (endpoint) => {
+        calls.endpoints.push(endpoint);
+        if (state.failNextConnect) {
+          state.failNextConnect = false;
+          throw new Error('Target page, context or browser has been closed');
+        }
+        return makeBrowser();
+      },
       launch: async () => { throw new Error('launch local não deveria ser usado com token'); },
     },
   };
@@ -863,8 +925,149 @@ test('agente pausa em tela de login/captcha para o Israel assumir', async () => 
     });
     assert.equal(result.needUser, true);
     assert.equal(result.blocker, 'login');
-    assert.match(result.summary, /assuma o controle/);
+    assert.match(result.summary, /espelhado aqui na conversa/);
+    assert.match(result.summary, /você já está no controle/);
+    assert.doesNotMatch(result.summary, /aba Sites/);
     assert.equal(nav.status(started.id).mode, 'manual');
     assert.ok(events.some(e => e.startsWith('need_user:')));
   } finally { nav.setPlaywrightForTests(null); }
+});
+
+test('sessão gratuita fecha: recupera cookies/URL e continua sem erro cru', async () => {
+  const fake = fakePlaywright();
+  fake.state.observation = {
+    title: 'Instagram', text: 'Página inicial',
+    elements: [], hasPasswordField: false, loginDetected: false, captcha: false, verification: false,
+  };
+  nav.setPlaywrightForTests(fake);
+  try {
+    const started = await nav.startSession({
+      browserlessToken: 'token-fake',
+      url: 'https://www.instagram.com/',
+    });
+    assert.equal(fake.calls.endpoints.length, 1);
+    fake.closeCurrent(); // limite ~2 min do Browserless
+
+    const observation = await nav.observe(started.id);
+    assert.equal(observation.url, 'https://www.instagram.com/');
+    assert.equal(fake.calls.endpoints.length, 2, 'não reconectou');
+    assert.equal(fake.calls.gotos.at(-1), 'https://www.instagram.com/');
+    assert.ok(fake.calls.addedCookies.some(cookies => cookies.some(c => c.name === 'sessao')),
+      'cookies não foram restaurados');
+    assert.ok(fake.calls.initScripts.length >= 1, 'localStorage não foi restaurado');
+    const status = nav.status(started.id);
+    assert.equal(status.recoveryCount, 1);
+    assert.match(status.notice, /sessão gratuita reiniciou, já voltei pra página/i);
+    assert.ok(status.secondsRemaining > 0);
+
+    const shot = await nav.screenshot(started.id);
+    assert.ok(Buffer.isBuffer(shot));
+    nav.setMode(started.id, 'manual');
+    await nav.act(started.id, { type: 'click', x: 320, y: 240 }, true);
+    assert.deepEqual(fake.calls.clicks.at(-1), { x: 320, y: 240 });
+  } finally { nav.setPlaywrightForTests(null); }
+});
+
+test('recuperação falha: erro amigável com tentar de novo, sem inglês técnico', async () => {
+  const fake = fakePlaywright();
+  nav.setPlaywrightForTests(fake);
+  try {
+    const started = await nav.startSession({
+      browserlessToken: 'token-fake',
+      url: 'https://www.instagram.com/',
+    });
+    fake.closeCurrent();
+    fake.state.failNextConnect = true;
+    await assert.rejects(
+      () => nav.screenshot(started.id),
+      (error) => {
+        assert.equal(error.code, 'browser_session_recovery_failed');
+        assert.match(error.message, /Tentar de novo/);
+        assert.doesNotMatch(error.message, /Target page|page\.evaluate|context or browser/i);
+        assert.equal(error.retryUrl, 'https://www.instagram.com/');
+        return true;
+      },
+    );
+    assert.equal(nav.status(started.id).state, 'failed');
+
+    const recovered = await nav.recoverSession(started.id, { browserlessToken: 'token-fake' });
+    assert.equal(recovered.state, 'active');
+    assert.equal(recovered.url, 'https://www.instagram.com/');
+  } finally { nav.setPlaywrightForTests(null); }
+});
+
+test('chat “Entre no meu Instagram”: cartão na conversa e login real detectado', async () => {
+  const fake = fakePlaywright();
+  fake.state.observation = {
+    title: 'Instagram', text: 'Entrar Cadastre-se',
+    elements: [
+      { index: 0, tag: 'input', type: 'text', text: 'Telefone, nome de usuário ou email', href: '', password: false },
+      { index: 1, tag: 'input', type: 'password', text: 'Senha', href: '', password: true },
+      { index: 2, tag: 'button', type: 'submit', text: 'Entrar', href: '', password: false },
+    ],
+    hasPasswordField: true, loginDetected: true, captcha: false, verification: false,
+  };
+  nav.setPlaywrightForTests(fake);
+  try {
+    const { text } = await chatPublic({
+      messages: [{ role: 'user', content: 'Entre no meu Instagram' }],
+      browserlessToken: 'token-fake-browserless',
+      byok: byokGemini(),
+    });
+    assert.match(text, /event: browser_session/);
+    assert.match(text, /event: need_user/);
+    assert.match(text, /espelhado aqui na conversa/);
+    assert.match(text, /você já está no controle/);
+    assert.doesNotMatch(text, /Target page|page\.evaluate|context or browser has been closed/i);
+    assert.doesNotMatch(text, /assuma o controle na aba Sites/i);
+  } finally { nav.setPlaywrightForTests(null); }
+});
+
+test('agente não inventa login quando o modelo pede usuário sem bloqueio real', async () => {
+  assert.equal(nav.detectBlockers({ text: 'login', elements: [], hasPasswordField: false, loginDetected: false }), null);
+  assert.equal(nav.detectBlockers({ loginDetected: true }), 'login');
+  assert.equal(nav.detectBlockers({ verification: true }), 'verification');
+
+  const fake = fakePlaywright();
+  nav.setPlaywrightForTests(fake);
+  try {
+    const started = await nav.startSession({ browserlessToken: 'token-fake', url: 'https://loja.exemplo/' });
+    fake.closeCurrent(); // fecha antes da primeira observação do agente
+    const decisions = [
+      '{"action":"need_user","summary":"Caí numa tela de login, assuma o controle na aba Sites"}',
+    ];
+    const events = [];
+    const result = await runBrowserAgent({
+      sessionId: started.id,
+      instruction: 'Veja o preço do fone no site',
+      decide: async () => decisions.shift(),
+      emit: (event, data) => events.push(`${event}:${data.text || ''}`),
+    });
+    assert.equal(result.needUser, false);
+    assert.doesNotMatch(result.summary, /tela de login|aba Sites/i);
+    assert.match(result.summary, /cartão/);
+    assert.equal(nav.status(started.id).mode, 'ai', 'não deveria passar para manual sem login real');
+    assert.equal(nav.status(started.id).recoveryCount, 1);
+    assert.ok(!events.some(e => e.startsWith('need_user:')));
+  } finally { nav.setPlaywrightForTests(null); }
+});
+
+test('interface tem cartão espelhado no chat e mesma sessão na aba Sites', async () => {
+  const html = await (await fetch(base + '/')).text();
+  const js = await (await fetch(base + '/app.js')).text();
+  const css = await (await fetch(base + '/styles.css')).text();
+  assert.match(html, /id="sitesBrowserCard"/);
+  assert.match(html, /RAEL\.AI 0\.3\.1/);
+  assert.match(js, /createBrowserCard\('chat'\)/);
+  assert.match(js, /createBrowserCard\('sites'\)/);
+  assert.match(js, /mountChatBrowserCard\(bubble\)/);
+  assert.match(js, /🖐 Assumir controle/);
+  assert.match(js, /🤖 Devolver pra IA/);
+  assert.match(js, /⏹ Encerrar/);
+  assert.match(js, /Digitar na página/);
+  assert.match(js, /▶ Abrir navegador real/);
+  assert.match(js, /setInterval\(\(\) => \{\s*if \(browserId && browserMirrorVisible\(\)\) refreshBrowserMirror\(\);/);
+  assert.match(js, /\}, 1500\);/);
+  assert.match(css, /\.browser-live-card/);
+  assert.match(css, /\.browser-live-screen\.manual/);
 });
