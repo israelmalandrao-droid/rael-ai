@@ -1,50 +1,66 @@
 # RAEL.AI
 
-Plataforma web de IA em português brasileiro: chat com vários provedores, navegador
-remoto real com controle manual, construtor de sites, gerador de projetos Android e
-geração/análise de imagens. Código real e executável — sem respostas simuladas: sem
-provedor configurado, a RAEL.AI avisa o que falta em vez de fingir.
+Sua IA em português brasileiro: conversa, criação de sites, projeto de aplicativo
+Android, imagens e navegador da IA. Código real e executável — sem respostas
+simuladas: sem chave configurada, a RAEL.AI avisa o que falta em vez de fingir.
 
-## Arquitetura (simples, barata, evolutiva)
+## Como usar (v0.2 — simples, sem token)
 
-- **Frontend**: HTML/CSS/JS vanilla responsivo (celular e computador), tema claro/escuro,
-  em `public/`. Sem build — hospeda grátis em Cloudflare Pages / Vercel / GitHub Pages.
-- **Backend**: Node.js ≥ 20 **sem dependências obrigatórias** (`src/server.mjs`),
-  HTTP + SSE para streaming do chat e progresso.
-- **Provedores de IA** (`src/providers.mjs`): adaptador genérico compatível com OpenAI
-  (OpenAI, DeepSeek, Groq, Mistral, OpenRouter, Ollama local e compatíveis) + adaptadores
-  próprios para **Google Gemini** e **Anthropic Claude**, todos com streaming real.
-- **Armazenamento**: arquivo JSON local (`data/db.json`) + projetos em `data/projects/`.
-  Caminho de evolução documentado: trocar `src/store.mjs` por Supabase/Postgres mantendo
-  a mesma interface (`loadDb/saveDb`).
-- **Navegador remoto** (`src/browser.mjs`): Playwright/Chromium opcional, com screenshot
-  ao vivo (polling), clique/digitação/rolagem/teclas, abas, pausa, modo manual
-  (mouse/teclado por coordenadas sobre a tela) e histórico de ações.
-- **Sites/Android** (`src/generators.mjs`): geram arquivos reais; sites têm preview,
-  editor, versões e download `.zip`; Android gera projeto Kotlin/Gradle completo +
-  workflow do GitHub Actions que compila o APK debug.
+1. Abra a RAEL.AI (no Render: a URL do serviço; local: `http://localhost:3000`).
+2. Toque em **Chave de IA** → **Google Gemini (Grátis)** → **Pegar minha chave
+   gratuita** (Google AI Studio, sem cartão) → crie a chave e copie.
+3. Cole a chave, toque em **Salvar e testar**. Se aparecer ✅, já pode conversar
+   na aba **Conversa**.
 
-## Segurança
+### Onde a chave fica (BYOK)
 
-- Chaves de API **criptografadas no servidor com AES-256-GCM** usando `RAEL_MASTER_KEY`
-  do ambiente; nunca são devolvidas ao frontend, nunca vão para logs nem para o repositório.
-  Remover o provedor apaga a chave e ela para de ser usada imediatamente.
-- `RAEL_ADMIN_TOKEN`: token de acesso à API/interface. **Obrigatório em produção**
-  (o servidor se recusa a subir sem ele, salvo `RAEL_ALLOW_NO_AUTH=1` explícito).
-- Navegador: esquemas `file:`, `javascript:` etc. bloqueados; CAPTCHA/login/MFA são
-  resolvidos por você no modo manual — a RAEL.AI **não contorna** segurança.
-  Compras/pagamentos/exclusões/publicações exigem confirmação explícita.
-- Conteúdo de páginas externas é tratado como dado não confiável, nunca como instrução.
-- Senhas de sites nunca são armazenadas: você faz login direto na sessão do navegador.
+A chave fica **só no seu aparelho/navegador** (`localStorage`). Ela viaja por HTTPS
+junto de cada mensagem para a IA responder e o servidor **não grava** a chave.
+Por isso funciona mesmo depois que o servidor gratuito dorme e reinicia, e sem
+precisar de token de administrador. Não compartilhe sua chave com ninguém.
+
+- Modelo padrão do Gemini: `gemini-3.8-flash` (nível gratuito atual), com opções
+  Flash recentes e campo para digitar outro modelo.
+- Se o modelo escolhido não existir na sua chave, a RAEL.AI troca sozinha para um
+  modelo Flash disponível e avisa qual usou.
+- Conversas e lista de projetos também ficam no aparelho.
+- Erros aparecem em português simples: chave inválida, modelo indisponível, limite
+  do plano gratuito, servidor acordando (com nova tentativa automática).
+
+## Áreas do app
+
+- **Conversa** — chat com streaming, indicador “digitando…”, sugestões, anexo de
+  imagem/arquivo, histórico local, nova conversa e botão parar.
+- **Chave de IA** — escolher provedor (Gemini e Groq gratuitos em destaque; também
+  OpenRouter, OpenAI, Claude, DeepSeek, Mistral, Ollama local e compatível OpenAI),
+  colar a chave e testar de verdade.
+- **Sites** — descreva e gere arquivos reais, com prévia, editor e download `.zip`.
+  Com a chave salva, a IA desenha o site; sem chave, usa o modelo pronto.
+- **Android** — gera o projeto Kotlin/Gradle completo com workflow do GitHub Actions
+  que compila o APK debug e entrega como artefato.
+- **Imagens** — analisar imagem pelo chat (funciona com Gemini gratuito); gerar
+  imagem exige provedor com modelo de imagem (ex.: OpenAI).
+- **Ajustes** — tema claro/escuro, status do servidor, navegador da IA e área
+  avançada (token do servidor).
+
+## Modo avançado (opcional)
+
+Quem administra o servidor pode salvar provedores no servidor (chaves criptografadas
+com AES-256-GCM via `RAEL_MASTER_KEY`) e usar o navegador remoto Playwright. Essas
+áreas exigem `RAEL_ADMIN_TOKEN` — para conversar, **não** precisa.
 
 ## Como rodar localmente
 
 ```bash
 cd rael-ai
-cp .env.example .env   # preencha RAEL_MASTER_KEY e RAEL_ADMIN_TOKEN
-npm start              # http://localhost:3000
-npm test               # testes automatizados (node:test)
+npm start    # http://localhost:3000
+npm test     # testes automatizados (node:test, provedores fake locais)
 ```
+
+Variáveis de ambiente (veja `.env.example`): `PORT`, `RAEL_DATA_DIR`,
+`RAEL_MASTER_KEY`, `RAEL_ADMIN_TOKEN` (obrigatório em produção para a área
+avançada), `RAEL_ALLOW_LOCAL_PROVIDER=1` só para desenvolvimento/testes com
+provedor em localhost.
 
 Navegador remoto (opcional, ~150 MB de Chromium):
 
@@ -52,48 +68,41 @@ Navegador remoto (opcional, ~150 MB de Chromium):
 npm run browser:install
 ```
 
-Depois abra a interface → **Modelos e provedores** → cadastre um provedor com **sua**
-chave de API (OpenAI, Gemini, Claude, Groq…) → **Testar conexão** → converse no Chat.
-Nunca cole chaves em chats ou no código; só no formulário da própria RAEL.AI.
+## Publicação gratuita
 
-## Publicação gratuita (honesto sobre limites)
+- **Render (plano gratuito, sem cartão)** — `render.yaml` incluso: Web Service Node,
+  health em `/api/health`. Limitações honestas: o serviço dorme após ~15 min sem
+  uso (primeiro acesso demora ~1 min; a interface avisa e tenta de novo), o disco é
+  temporário (projetos gerados somem no reinício — baixe o `.zip`) e o navegador da
+  IA pode não ligar por falta de memória. Como a chave e as conversas ficam no
+  aparelho, conversar continua funcionando após o reinício.
+- **GitHub Pages** — publica só a interface (`public/`); sem backend, o chat não
+  responde. Use a URL do Render como endereço principal.
+- **Container/VM** — `Dockerfile` incluso para backend + Chromium com disco
+  persistente.
 
-| Parte | Onde roda grátis | Observação |
-|---|---|---|
-| Frontend (`public/`) | Cloudflare Pages, Vercel, GitHub Pages | `vercel.json` e `wrangler.toml.example` inclusos |
-| Backend (chat/provedores/projetos) | Container/VM com plano gratuito ou barato, via `Dockerfile` | Precisa de disco persistente para `data/` e das variáveis de ambiente |
-| Navegador persistente | **Não** roda em serverless gratuito (Vercel/Cloudflare Workers) | Exige o mesmo container/VM do backend (imagem Playwright) ou serviço de navegador remoto |
-| APK Android | GitHub Actions (grátis em repo público; minutos inclusos em repo privado) | Workflow gerado em cada projeto Android |
-| Banco | JSON local no volume | Evolução: Supabase (Postgres) trocando `src/store.mjs` |
+## Segurança
 
-Passo a passo sugerido:
-1. Suba este repositório para o **GitHub** (sua conta).
-2. Frontend: conecte o repo na **Vercel** ou **Cloudflare Pages** (pasta de saída `public`).
-3. Backend+navegador: faça deploy do `Dockerfile` em um serviço de container/VM,
-   definindo `RAEL_MASTER_KEY`, `RAEL_ADMIN_TOKEN` e volume para `/app/data`.
-4. Acesse a URL do backend (a interface já vem servida por ele) e cadastre seu provedor.
-
-> Sem contas conectadas (GitHub/Vercel/Cloudflare) nada disso é publicado automaticamente —
-> e a RAEL.AI nunca inventa URL de publicação.
-
-## Limitações conhecidas desta versão
-
-- Um usuário (token de admin único); multiusuário exige autenticação + banco (Supabase).
-- Screenshot do navegador por polling (~1,2 s), não vídeo WebRTC.
-- Geração de imagem só em provedores compatíveis com OpenAI (`/images/generations`);
-  análise de imagem depende de modelo de visão do provedor escolhido.
-- APK só após compilação no CI/local com Android SDK — o pacote gerado é o código-fonte.
+- Chave BYOK nunca é gravada no servidor nem vai para logs; endpoints BYOK têm
+  limite de requisições por IP e validação anti-SSRF da URL do provedor.
+- Provedores do servidor: chaves criptografadas AES-256-GCM, nunca devolvidas ao
+  navegador.
+- Navegador: esquemas `file:`, `javascript:` etc. bloqueados; CAPTCHA/login/MFA são
+  resolvidos por você no modo manual — a RAEL.AI **não contorna** segurança.
+  Compras/pagamentos/exclusões/publicações exigem confirmação explícita.
+- Conteúdo de páginas externas é tratado como dado não confiável, nunca como instrução.
 
 ## Estrutura
 
 ```
-public/            interface (chat, provedores, navegador, construtor, Android, imagens)
+public/            interface mobile-first (conversa, chave, sites, Android, imagens, ajustes)
 src/server.mjs     API HTTP + SSE + arquivos estáticos + preview
-src/providers.mjs  adaptadores OpenAI-compatível / Gemini / Claude
-src/browser.mjs    navegador remoto Playwright (opcional)
+src/providers.mjs  adaptadores Gemini / OpenAI-compatível / Claude + BYOK + fallback de modelo
+src/browser.mjs    navegador remoto Playwright (opcional, área avançada)
 src/generators.mjs geradores de site e de projeto Android
 src/store.mjs      banco JSON + criptografia AES-256-GCM
 src/zip.mjs        .zip sem dependências
 test/              testes automatizados
+render.yaml        deploy gratuito no Render
 Dockerfile         backend + Chromium para container/VM
 ```

@@ -1,3 +1,78 @@
+# RAEL.AI — Relatório v0.2.0 (26/12/2026)
+
+## Por que a v0.1 não funcionou para o Israel (diagnóstico)
+
+1. **Token bloqueando tudo**: toda a API exigia `RAEL_ADMIN_TOKEN`. Sem colar o token
+   do Render em Configurações, salvar o provedor e conversar retornavam 401 com erro
+   pouco visível — a chave colada nunca era salva/testada de verdade.
+2. **Modelo antigo**: o padrão era `gemini-2.0-flash`, fora do nível gratuito atual
+   (hoje: `gemini-3.8-flash`, `gemini-4-hydrogen`, `gemini-3.6-flash`,
+   `gemini-3.5-flash-lite` etc.).
+3. **Disco temporário do Render**: provedores/conversas salvos no servidor somem
+   quando o serviço gratuito dorme/reinicia.
+4. **Layout mobile ruim**: header cheio de abas com nomes longos, conversa e caixa
+   de mensagem fora de foco no celular.
+
+## O que mudou na v0.2
+
+- **Visual novo, mobile-first, conversa em primeiro lugar**: barra superior compacta
+  com logo e status (● provedor/modelo ou ○ falta chave), bolhas de mensagem
+  (usuário à direita em roxo, IA à esquerda com avatar ⚡), estado vazio acolhedor
+  com sugestões tocáveis, compositor fixo embaixo com botão redondo de enviar,
+  indicador “digitando…”, banner/toast de erro bem visível em pt-BR simples.
+  Navegação inferior no celular (lateral no desktop): Conversa, Chave de IA, Sites,
+  Android, Imagens, Ajustes. Tema claro/escuro.
+- **BYOK — funciona sem token**: a chave fica no navegador do usuário
+  (`localStorage`), vai por HTTPS junto de cada pedido e o servidor usa na hora,
+  **sem gravar**. Conversar, testar a chave, gerar site/Android e imagem não
+  dependem mais de `RAEL_ADMIN_TOKEN` nem do disco do Render. Provedores salvos no
+  servidor e navegador da IA continuam como área avançada protegida por token.
+  Endpoints BYOK têm limite por IP e validação anti-SSRF da URL do provedor.
+- **Tela “Chave de IA” simples**: Gemini em destaque (selo Grátis), link para pegar
+  a chave, colar, escolher modelo (padrão `gemini-3.8-flash`, opções Flash recentes
+  ou digitar outro) e **Salvar e testar** com ✅/❌ e motivo compreensível. Se o
+  modelo não existir na chave, troca para um Flash disponível e avisa.
+- **Chat robusto**: streaming, parar, nova conversa, histórico local no aparelho,
+  anexo de imagem/arquivo, erros acionáveis (chave inválida, modelo indisponível,
+  limite gratuito) e nova tentativa automática quando o servidor gratuito está
+  acordando. Troca automática de modelo também durante o chat, com aviso.
+- **Sites/Android/Imagens/Navegador** mantidos com o novo visual; gerar site com a
+  chave do usuário; projeto acessível por link (ver/baixar/editar) sem token;
+  navegador continua avisando a limitação do plano gratuito.
+- Interface servida **sem cache**, para a atualização chegar no celular na hora.
+
+## Testes e evidências
+
+- `npm test`: **18/18 passando**, incluindo: health v0.2/BYOK; área avançada exige
+  token e BYOK não; chat sem chave com erro visível; teste BYOK Gemini sem token
+  (provedor fake local); modelo antigo sugere/troca para `gemini-3.8-flash`; chave
+  inválida com erro compreensível; chat BYOK Gemini e OpenAI-compatível com
+  streaming; chave BYOK **não** gravada no banco do servidor; site/Android sem
+  token com preview e download; imagem com Gemini avisa limitação; interface
+  servida sem cache.
+- Servidor local + `curl`: `/api/health` → `{"ok":true,"version":"0.2.0","byok":true}`;
+  chat sem chave → erro SSE acionável; home HTTP 200.
+- **Screenshot mobile (390×844, Chromium local)**: tela inicial limpa com aviso
+  “cole sua chave gratuita”, sugestões e botão roxo; conversa com bolha do usuário
+  à direita e resposta da IA à esquerda com avatar, status verde
+  “Google Gemini · gemini-3.8-flash” (provedor fake local, sem chave real); tela
+  Chave de IA com cartões de provedores alinhados e selo Grátis. Detalhes vistos e
+  corrigidos: botão parar aparecendo junto do enviar, placeholder quebrando linha
+  e rótulo “Chave de IA” quebrando na barra inferior.
+- Não testado com chave real do usuário (por design: a chave só entra no aparelho
+  dele). Publicação/redeploy não feitos nesta etapa.
+
+## Arquivos alterados em relação à v0.1
+
+- `public/index.html`, `public/styles.css`, `public/app.js` — interface nova
+- `src/providers.mjs` — BYOK, modelos atuais, fallback de modelo, erros amigáveis
+- `src/server.mjs` — endpoints BYOK sem token, `/api/byok/test`, health v0.2
+- `test/app.test.mjs` — testes BYOK com provedores fake locais
+- `package.json` — versão 0.2.0
+- `README.md`, `RELATORIO.md` — novo fluxo documentado
+
+---
+
 # RAEL.AI — Relatório de entrega (v0.1.0, 25/12/2026)
 
 Classificação: **1** funcionando e testado · **2** implementado, aguardando credenciais ·
