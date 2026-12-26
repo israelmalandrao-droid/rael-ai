@@ -8,7 +8,7 @@ import * as nav from './browser.mjs';
 import { generateSite, generateAndroid } from './generators.mjs';
 import { zipDirectory } from './zip.mjs';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.2.1';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC = path.join(ROOT, 'public');
@@ -153,7 +153,7 @@ export function createServer() {
               signal: ctrl.signal,
               onStatus: (text) => emit('status', { text }),
             });
-            emit('done', { text: r.text, modelUsed: r.modelUsed, fellBackFrom: r.fellBackFrom });
+            emit('done', { text: r.text, modelUsed: r.modelUsed, fellBackFrom: r.fellBackFrom, fallbackReason: r.fallbackReason, attempts: r.attempts });
           } catch (e) {
             if (e.name !== 'AbortError') emit('error', { text: e.message, code: e.code || 'error' });
           }

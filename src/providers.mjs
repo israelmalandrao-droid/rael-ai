@@ -19,6 +19,19 @@ export const GEMINI_FREE_MODELS = [
   'gemini-2.5-flash-lite',
 ];
 
+/**
+ * Ordem de troca automática quando um modelo está sobrecarregado (503/500),
+ * no limite gratuito (429) ou indisponível na chave (404): do Flash mais
+ * novo para os Flash-Lite mais leves, que costumam ter fila menor.
+ */
+export const GEMINI_FALLBACK_MODELS = [
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-2.5-flash-lite',
+];
+
 export const PRESETS = [
   { id: 'gemini', name: 'Google Gemini', badge: 'Grátis', type: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', defaultModel: 'gemini-3.8-flash', models: GEMINI_FREE_MODELS, docs: 'https://aistudio.google.com/apikey', hint: 'Chave gratuita no Google AI Studio, sem cartão.' },
   { id: 'groq', name: 'Groq', badge: 'Grátis', type: 'openai', baseUrl: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile', models: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'], docs: 'https://console.groq.com/keys', hint: 'Chave gratuita no console da Groq.' },
@@ -128,16 +141,43 @@ export async function testProvider(p) {
   const wanted = String(p.model || '').replace(/^models\//, '');
   const available = !wanted || models.includes(wanted);
   const suggested = available ? wanted : (pickFlashModel(models) || models[0] || wanted);
-  return {
-    ok: true,
-    models: models.slice(0, 60),
-    model: wanted,
-    modelAvailable: available,
-    suggestedModel: suggested,
-    note: available
-      ? `Chave válida. Modelo ${wanted} pronto para conversar.`
-      : `Chave válida, mas o modelo ${wanted} não está disponível nela. Troquei para ${suggested}.`,
-  };
+  // Teste de verdade: manda um "oi" curto. Se o modelo estiver sobrecarregado
+  // (503/429), a troca automática tenta os próximos e já devolve o que respondeu.
+  try {
+    const probe = await chatWithFallback(
+      { ...p, model: suggested },
+      [{ role: 'user', content: 'Responda só: ok' }],
+      null,
+      { attemptTimeoutMs: 20000 },
+    );
+    const used = probe.modelUsed;
+    return {
+      ok: true,
+      models: models.slice(0, 60),
+      model: wanted,
+      modelAvailable: available,
+      suggestedModel: used,
+      modelUsed: used,
+      note: used === wanted
+        ? `Chave válida. Modelo ${used} respondeu e está pronto para conversar.`
+        : `Chave válida! O modelo ${wanted} estava ${probe.fallbackReason === 'busy' ? 'sobrecarregado' : 'indisponível'}, então troquei para ${used}, que respondeu.`,
+    };
+  } catch (e) {
+    if (e.code === 'all_models_busy') {
+      // A chave é válida (listou os modelos); só está tudo lotado agora.
+      // Salva mesmo assim: na conversa a troca automática tenta de novo.
+      return {
+        ok: true,
+        busy: true,
+        models: models.slice(0, 60),
+        model: wanted,
+        modelAvailable: available,
+        suggestedModel: suggested,
+        note: 'Chave válida e salva! Os modelos gratuitos estão sobrecarregados neste momento, mas na conversa eu tento outros modelos automaticamente. Manda um “oi” daqui a pouquinho.',
+      };
+    }
+    throw e;
+  }
 }
 
 /**
@@ -172,6 +212,7 @@ export function validateByok(byok) {
   }
   return {
     id: 'byok',
+    presetId: preset?.id || byok.presetId || '',
     name: String(byok.name || preset?.name || 'Minha IA').slice(0, 60),
     type, baseUrl, model,
     apiKey: String(byok.apiKey).trim(),
@@ -250,29 +291,103 @@ export async function chatStream(p, messages, onToken, { signal } = {}) {
 }
 
 /**
- * Chat com troca automática de modelo: se o modelo escolhido não existir para
- * a chave (ex.: modelo antigo), lista os modelos, escolhe um Flash disponível
- * e tenta de novo uma vez, avisando qual modelo foi usado.
+ * Modelos a tentar, em ordem: o escolhido primeiro, depois os equivalentes
+ * do mesmo provedor (sem repetir). Gemini usa a cadeia Flash/Flash-Lite;
+ * outros provedores usam a lista do preset (identificado pelo presetId ou
+ * pela URL oficial). Sem lista, só o modelo escolhido (com 1 retry).
  */
-export async function chatWithFallback(p, messages, onToken, { signal, onStatus } = {}) {
-  let emitted = false;
-  const track = (t) => { emitted = true; onToken?.(t); };
-  try {
-    const text = await chatStream(p, messages, track, { signal });
-    if (!text.trim()) throw new ProviderError('A IA respondeu vazio. Tente reformular a pergunta.', { code: 'empty' });
-    return { text, modelUsed: p.model, fellBackFrom: null };
-  } catch (e) {
-    const modelProblem = e.code === 'model_unavailable' || e.status === 404;
-    if (!modelProblem || emitted || signal?.aborted) throw e;
-    let models = [];
-    try { models = await listModels(p); } catch { throw e; }
-    const candidate = pickFlashModel(models.filter(m => m !== p.model)) || models.find(m => m !== p.model);
-    if (!candidate) throw e;
-    onStatus?.(`O modelo ${p.model} não está disponível na sua chave. Tentando com ${candidate}…`);
-    const text = await chatStream({ ...p, model: candidate }, messages, onToken, { signal });
-    if (!text.trim()) throw new ProviderError('A IA respondeu vazio. Tente reformular a pergunta.', { code: 'empty' });
-    return { text, modelUsed: candidate, fellBackFrom: p.model };
+export function fallbackChain(p) {
+  const chosen = String(p.model || '').replace(/^models\//, '');
+  let equivalents = [];
+  if (p.type === 'gemini') {
+    equivalents = GEMINI_FALLBACK_MODELS;
+  } else {
+    const preset = PRESETS.find(x => x.id === p.presetId)
+      || PRESETS.find(x => x.baseUrl && trim(x.baseUrl) === trim(p.baseUrl));
+    equivalents = preset?.models || [];
   }
+  const chain = [chosen, ...equivalents.filter(m => m && m !== chosen)];
+  return chain.slice(0, 5); // no máximo 5 tentativas
+}
+
+const RETRYABLE = new Set(['rate_limit', 'provider_down', 'timeout', 'network', 'model_unavailable', 'empty']);
+function isRetryable(e) {
+  return RETRYABLE.has(e.code) || [429, 500, 502, 503, 504, 404].includes(e.status);
+}
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+/**
+ * Chat com troca automática de modelo. Se o modelo escolhido estiver
+ * sobrecarregado (503/500), no limite gratuito (429), demorar demais ou não
+ * existir na chave (404), tenta os próximos modelos equivalentes sozinho,
+ * avisando pelo onStatus. Timeout por tentativa até o primeiro pedaço da
+ * resposta, para a tela não travar. Se já chegou texto, não troca (evita
+ * resposta duplicada). Retorna { text, modelUsed, fellBackFrom, fallbackReason, attempts }.
+ */
+export async function chatWithFallback(p, messages, onToken, { signal, onStatus, attemptTimeoutMs = 30000 } = {}) {
+  const chain = fallbackChain(p);
+  const original = chain[0];
+  const name = p.name || 'provedor';
+  const delayMs = Number(process.env.RAEL_FALLBACK_DELAY_MS ?? 700);
+  let lastError = null;
+  let reason = null;
+  // Sem modelos alternativos: uma segunda chance no mesmo modelo após espera.
+  const attempts = chain.length > 1 ? chain : [chain[0], chain[0]];
+
+  for (let i = 0; i < attempts.length; i++) {
+    const model = attempts[i];
+    if (signal?.aborted) throw Object.assign(new Error('Cancelado.'), { name: 'AbortError' });
+    if (i > 0) {
+      onStatus?.(model === attempts[i - 1]
+        ? `O ${name} está sobrecarregado agora. Tentando de novo…`
+        : reason === 'unavailable'
+          ? `O modelo ${attempts[i - 1]} não está disponível na sua chave. Tentando com ${model}…`
+          : `O modelo ${attempts[i - 1]} está sobrecarregado agora. Tentando com ${model}…`);
+      if (delayMs > 0) await sleep(delayMs * i);
+    }
+    let emitted = false;
+    const ctrl = new AbortController();
+    const onAbort = () => ctrl.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, attemptTimeoutMs);
+    const track = (t) => {
+      if (!emitted) { emitted = true; clearTimeout(timer); }
+      onToken?.(t);
+    };
+    try {
+      const text = await chatStream({ ...p, model }, messages, track, { signal: ctrl.signal });
+      if (!text.trim()) throw new ProviderError('A IA respondeu vazio.', { code: 'empty' });
+      return {
+        text,
+        modelUsed: model,
+        fellBackFrom: model !== original ? original : null,
+        fallbackReason: model !== original ? reason : null,
+        attempts: attempts.slice(0, i + 1),
+      };
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      if (timedOut && !emitted) {
+        e = new ProviderError(`O modelo ${model} demorou demais para responder.`, { code: 'timeout' });
+      }
+      lastError = e;
+      reason = (e.code === 'model_unavailable' || e.status === 404) ? 'unavailable' : 'busy';
+      // Já chegou texto ou erro que trocar de modelo não resolve (chave
+      // inválida, sem permissão…): para por aqui.
+      if (emitted || !isRetryable(e)) throw e;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  // Todos os modelos tentados falharam por sobrecarga/limite/indisponível.
+  const tried = [...new Set(attempts)].length;
+  if (reason === 'unavailable') throw lastError;
+  throw new ProviderError(
+    `Os modelos do ${name} estão sobrecarregados neste momento — tentei ${tried} ${tried === 1 ? 'modelo' : 'modelos'} e nenhum respondeu. Isso é comum no plano gratuito em horário de pico. Espere um minutinho e toque em “Tentar de novo”.`,
+    { status: lastError?.status || 503, code: 'all_models_busy' },
+  );
 }
 
 async function readSse(res, extract, onToken) {
