@@ -142,7 +142,7 @@ export async function runBrowserAgent({
     if (blocker) {
       nav.setMode(sessionId, 'manual');
       const summary = blocker === 'captcha'
-        ? 'Caí numa verificação anti-robô (captcha) na página real, e eu não consigo nem devo contornar. O navegador está espelhado aqui na conversa: você já está no controle — toque na tela, resolva a verificação e depois toque em “Devolver pra IA”.'
+        ? 'O site desconfiou e pediu captcha porque este navegador fica num servidor, não no seu celular. Eu não consigo nem devo contornar, e congelei a automação para não atrapalhar: a tela está espelhada aqui na conversa e você já está no controle. Selecione as imagens, toque em “Verificar”, não feche esta tela e depois toque em “Devolver pra IA” que eu continuo.'
         : blocker === 'verification'
           ? 'A página real está pedindo um código de verificação. O navegador está espelhado aqui na conversa e você já está no controle: digite o código direto no site e depois toque em “Devolver pra IA”. Nunca mande o código no chat.'
           : 'Caí numa tela de login de verdade. Por segurança, quem digita a senha é você: o navegador está espelhado aqui na conversa e você já está no controle. Toque no campo, faça login na página real e depois toque em “Devolver pra IA”. Nunca mande sua senha no chat.';

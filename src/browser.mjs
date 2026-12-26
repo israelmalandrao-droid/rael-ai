@@ -36,6 +36,10 @@ export const VIEWPORT = { width: 430, height: 932 }; // celular: tela legível e
 const SESSION_TTL_MS = 30 * 60 * 1000;
 const REMOTE_SESSION_MS = 110 * 1000;
 const RECOVERED_NOTICE = 'A sessão gratuita reiniciou, já voltei pra página.';
+const CAPTCHA_RECOVERED_NOTICE = 'A sessão gratuita expirou durante a verificação e eu já voltei pra mesma página, com seus cookies restaurados. O site pode pedir o captcha de novo — se pedir, resolva na tela espelhada sem fechar esta tela.';
+export const CAPTCHA_EXPLANATION = 'O site desconfiou e pediu captcha porque este navegador fica num servidor, não no seu celular. Eu não consigo nem devo contornar: você resolve na tela espelhada aqui na conversa e eu continuo depois. Não dá para prometer que ele nunca vai pedir.';
+export const BROWSER_LOCALE = 'pt-BR';
+export const BROWSER_TIMEZONE = 'America/Sao_Paulo';
 
 const sessions = new Map();
 const BLOCKED = /^(file|javascript|data|chrome|about|view-source):/i;
@@ -143,7 +147,7 @@ function get(id) {
 export function sessionInfo(id) {
   const s = sessions.get(id);
   if (!s || Date.now() > s.expiresAt) return null;
-  return { remote: s.remote, needsAdmin: s.needsAdmin, state: s.state, url: s.lastUrl || '' };
+  return { remote: s.remote, needsAdmin: s.needsAdmin, state: s.state, url: s.lastUrl || '', blocker: s.blocker || null, mode: s.mode };
 }
 
 function log(s, action, detail = '') {
@@ -154,6 +158,11 @@ function log(s, action, detail = '') {
 }
 
 function guard(s, manual) {
+  // Captcha detectado: agente congelado. Só o toque manual do Israel anda;
+  // nenhuma observação/clique da automação mexe na página durante a resolução.
+  if (s.blocker === 'captcha' && !manual) {
+    throw new BrowserError('A verificação anti-robô está na tela e a automação está congelada. Resolva o captcha na tela espelhada e depois toque em “Devolver pra IA”.', { code: 'captcha_manual', sessionId: s.id, retryUrl: s.lastUrl });
+  }
   if (s.paused && !manual) throw new BrowserError('A automação está pausada. Retome ou assuma o controle no cartão do navegador.', { code: 'browser_paused', sessionId: s.id, retryUrl: s.lastUrl });
   if (s.mode === 'manual' && !manual) throw new BrowserError('Você está no controle manual. Toque em “Devolver pra IA” para eu continuar.', { code: 'manual_mode', sessionId: s.id, retryUrl: s.lastUrl });
   if (s.mode === 'ai' && manual) throw new BrowserError('Toque em “Assumir controle” no cartão do navegador antes de clicar ou digitar na página.', { code: 'ai_mode', sessionId: s.id, retryUrl: s.lastUrl });
@@ -247,7 +256,9 @@ async function prepareContext(browser, storageState = null) {
     const proxy = process.env.RAEL_BROWSER_PROXY || process.env.HTTPS_PROXY || process.env.https_proxy;
     context = await browser.newContext({
       viewport: VIEWPORT,
-      locale: 'pt-BR',
+      // Localização legítima e coerente: sessão brasileira, como o Israel.
+      locale: BROWSER_LOCALE,
+      timezoneId: BROWSER_TIMEZONE,
       ...(storageState ? { storageState } : {}),
       ...(proxy ? { proxy: { server: proxy, bypass: '127.0.0.1,localhost' } } : {}),
     });
@@ -257,6 +268,17 @@ async function prepareContext(browser, storageState = null) {
   let page = context.pages?.()[0];
   if (!page) page = await context.newPage();
   await page.setViewportSize?.(VIEWPORT).catch(() => {});
+  // Contexto padrão do Browserless já vem criado: ajusta idioma/fuso pela
+  // API oficial do Chromium (CDP), sem mascarar IP nem enganar detecção.
+  try { await context.setExtraHTTPHeaders?.({ 'Accept-Language': 'pt-BR,pt;q=0.9' }); } catch { /* segue sem */ }
+  try {
+    if (typeof context.newCDPSession === 'function') {
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('Emulation.setTimezoneOverride', { timezoneId: BROWSER_TIMEZONE }).catch(() => {});
+      await cdp.send('Emulation.setLocaleOverride', { locale: BROWSER_LOCALE }).catch(() => {});
+      await cdp.detach?.().catch(() => {});
+    }
+  } catch { /* API não permitiu; sessão continua utilizável */ }
   return { context, page };
 }
 
@@ -372,6 +394,10 @@ function publicStatus(s) {
     viewport: actualViewport(s),
     notice: s.notice || '',
     noticeAt: s.noticeAt || null,
+    blocker: s.blocker || null,
+    captcha: s.blocker === 'captcha',
+    agentFrozen: s.blocker === 'captcha',
+    captchaSince: s.captchaSince || null,
     recoveryCount: s.recoveryCount || 0,
     connectedAt: s.connectedAt,
     remoteExpiresAt,
@@ -417,7 +443,14 @@ export async function recoverSession(id, { browserlessToken = '', url = '', reas
       }
       s.state = 'active';
       s.recoveryCount = (s.recoveryCount || 0) + 1;
-      s.notice = RECOVERED_NOTICE;
+      if (s.blocker === 'captcha') {
+        // Expirou no meio da verificação: volta para a mesma página com
+        // cookies restaurados e continua no controle manual do Israel.
+        s.mode = 'manual';
+        s.notice = CAPTCHA_RECOVERED_NOTICE;
+      } else {
+        s.notice = RECOVERED_NOTICE;
+      }
       s.noticeAt = Date.now();
       rememberPage(s);
       await snapshot(s, { force: true });
@@ -530,6 +563,8 @@ export async function startSession({ browserlessToken = '', endpoint = '', url =
     state: 'starting',
     notice: '',
     noticeAt: null,
+    blocker: null,
+    captchaSince: null,
     recoveryCount: 0,
     recovering: null,
     reconnect: token ? { token, endpoint: String(endpoint || '') } : null,
@@ -571,12 +606,16 @@ export async function goto(id, url, manual = false) {
 export async function screenshot(id, { browserlessToken = '' } = {}) {
   const s = get(id);
   if (browserlessToken && s.remote) s.reconnect = { ...(s.reconnect || {}), token: String(browserlessToken).trim() };
+  const detailed = s.mode === 'manual' || s.blocker === 'captcha';
   const shot = await withRecovery(
     s,
-    () => s.page.screenshot({ type: 'jpeg', quality: 65 }),
+    // No manual/captcha a tela precisa estar nítida para selecionar imagens.
+    () => s.page.screenshot({ type: 'jpeg', quality: detailed ? 88 : 65 }),
     { retry: true, actionLabel: 'espelhar tela' },
   );
-  await snapshot(s);
+  // Durante o captcha nada de snapshot/observação extra: só espelhar a tela,
+  // para não perturbar a mesma sessão que o Israel está resolvendo.
+  if (s.blocker !== 'captcha') await snapshot(s);
   return shot;
 }
 
@@ -645,6 +684,17 @@ export async function observe(id) {
   }), { retry: true, actionLabel: 'observar página' });
   s._title = data.title || s._title;
   rememberPage(s);
+  const blocker = detectBlockers(data);
+  if (blocker === 'captcha') {
+    if (s.blocker !== 'captcha') s.captchaSince = Date.now();
+    s.blocker = 'captcha';
+    s.mode = 'manual'; // congela o agente; quem resolve é o Israel
+  } else if (blocker) {
+    s.blocker = blocker;
+  } else {
+    s.blocker = null;
+    s.captchaSince = null;
+  }
   await snapshot(s, { force: true });
   return { url: safePageUrl(s), ...data, status: publicStatus(s) };
 }
@@ -814,7 +864,12 @@ export async function act(id, action, manual = false) {
 export function setMode(id, mode) {
   const s = get(id);
   s.mode = mode === 'manual' ? 'manual' : 'ai';
-  if (s.mode === 'ai') s.paused = false;
+  if (s.mode === 'ai') {
+    s.paused = false;
+    // Devolver pra IA = Israel terminou (ex.: resolveu o captcha).
+    s.blocker = null;
+    s.captchaSince = null;
+  }
   log(s, s.mode === 'manual' ? 'controle assumido pelo usuário' : 'controle devolvido à IA');
   return publicStatus(s);
 }

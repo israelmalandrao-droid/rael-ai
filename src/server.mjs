@@ -15,7 +15,7 @@ import {
   createWebSession, getWebSession, endWebSession,
 } from './web.mjs';
 
-export const VERSION = '0.3.3';
+export const VERSION = '0.3.4';
 
 /** Exceção anti-SSRF só para testes locais (loopback) — nunca em produção. */
 const allowLocalWeb = () =>
@@ -233,7 +233,7 @@ const hasRemoteBrowser = (body) =>
 function blockerSummary(blocker, siteName = '') {
   const where = siteName ? ` do ${siteName}` : '';
   if (blocker === 'captcha') {
-    return `Abri a página${where}, mas caiu numa verificação anti-robô (captcha), que eu não consigo nem devo contornar. O navegador está espelhado aqui na conversa e você já está no controle: toque na tela, resolva a verificação e depois toque em “Devolver pra IA” ou me peça o próximo passo.`;
+    return `Abri a página${where}, mas o site desconfiou e pediu captcha porque este navegador fica num servidor, não no seu celular. Eu não consigo nem devo contornar, e congelei a automação para não atrapalhar: a tela está espelhada aqui na conversa e você já está no controle. Selecione as imagens, toque em “Verificar”, não feche esta tela e depois toque em “Devolver pra IA” ou me peça o próximo passo. Não dá para prometer que ele nunca vai pedir.`;
   }
   if (blocker === 'verification') {
     return `Abri a página${where} e ela está pedindo um código de verificação. Você já está no controle no cartão do navegador aqui na conversa: digite o código direto no site. Nunca mande o código no chat.`;
@@ -286,38 +286,49 @@ async function openKnownSite(body, emit, site) {
  * verdade passa onde o fetch do servidor gratuito é recusado) e extrair os
  * resultados da página observada. Captcha/consentimento pausa para o Israel.
  */
-async function searchViaBrowser(body, emit, query, { preferGoogle = false } = {}) {
+async function searchViaBrowser(body, emit, query) {
+  // Último recurso de verdade: a cadeia de buscadores/leitor já falhou.
+  // Nunca começa pelo Google (o que mais pede captcha para servidor/
+  // automação): tenta primeiro o buscador menos agressivo no Chrome real.
+  const engines = [
+    { name: 'Mojeek', url: `https://www.mojeek.com/search?q=${encodeURIComponent(query)}` },
+    { name: 'Bing', url: `https://www.bing.com/search?q=${encodeURIComponent(query)}&setlang=pt-BR&cc=BR` },
+  ];
+  emit('status', { text: 'Os buscadores recusaram o servidor. Como último recurso, vou pesquisar pelo navegador real — ele pode pedir uma verificação (captcha) para você resolver na tela.' });
   const { sessionId } = await ensureBrowserSession(body, emit);
-  const engine = preferGoogle ? 'Google' : 'Bing';
-  const searchUrl = preferGoogle
-    ? `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=pt-BR`
-    : `https://www.bing.com/search?q=${encodeURIComponent(query)}&setlang=pt-BR&cc=BR`;
-  emit('status', { text: `Os buscadores recusaram o servidor; pesquisando no ${engine} pelo navegador real…` });
-  await nav.goto(sessionId, searchUrl);
-  const observation = await nav.observe(sessionId);
-  try { emit('browser_status', { sessionId, status: nav.status(sessionId) }); } catch { /* polling do cartão */ }
-  const blocker = detectPageBlocker(observation);
-  if (blocker) {
-    nav.setMode(sessionId, 'manual');
-    const summary = blockerSummary(blocker, engine);
-    emit('need_user', { text: summary, url: observation.url, blocker, sessionId, status: nav.status(sessionId) });
-    return { sessionId, needUser: true, blocker, summary, url: observation.url, results: [] };
+  let lastObservation = null;
+  for (const engine of engines) {
+    emit('status', { text: `Pesquisando no ${engine.name} pelo navegador real…` });
+    await nav.goto(sessionId, engine.url);
+    const observation = await nav.observe(sessionId);
+    lastObservation = observation;
+    try { emit('browser_status', { sessionId, status: nav.status(sessionId) }); } catch { /* polling do cartão */ }
+    const blocker = detectPageBlocker(observation);
+    if (blocker) {
+      nav.setMode(sessionId, 'manual');
+      const summary = blockerSummary(blocker, engine.name);
+      emit('need_user', { text: summary, url: observation.url, blocker, sessionId, status: nav.status(sessionId) });
+      return { sessionId, needUser: true, blocker, summary, url: observation.url, results: [] };
+    }
+    const internal = /(^|\.)(google\.[a-z.]+|bing\.com|microsoft\.com|gstatic\.com|mojeek\.com)$/i;
+    const results = [];
+    for (const el of observation.elements || []) {
+      if (!el.href || !/^https?:\/\//i.test(el.href)) continue;
+      let host = '';
+      try { host = new URL(el.href).hostname; } catch { continue; }
+      if (internal.test(host)) continue;
+      const title = String(el.text || '').trim();
+      if (title.length < 4) continue;
+      if (results.some(r => r.url === el.href)) continue;
+      results.push({ title: title.slice(0, 180), url: el.href, snippet: '' });
+      if (results.length >= 8) break;
+    }
+    console.log(`[RAEL busca] rota=navegador-real (${engine.name}) resultados=${results.length}`);
+    if (results.length) {
+      return { sessionId, needUser: false, blocker: null, engine: engine.name, url: observation.url, results, pageText: observation.text || '' };
+    }
   }
-  const internal = /(^|\.)(google\.[a-z.]+|bing\.com|microsoft\.com|gstatic\.com)$/i;
-  const results = [];
-  for (const el of observation.elements || []) {
-    if (!el.href || !/^https?:\/\//i.test(el.href)) continue;
-    let host = '';
-    try { host = new URL(el.href).hostname; } catch { continue; }
-    if (internal.test(host)) continue;
-    const title = String(el.text || '').trim();
-    if (title.length < 4) continue;
-    if (results.some(r => r.url === el.href)) continue;
-    results.push({ title: title.slice(0, 180), url: el.href, snippet: '' });
-    if (results.length >= 8) break;
-  }
-  console.log(`[RAEL busca] rota=navegador-real (${engine}) resultados=${results.length}`);
-  return { sessionId, needUser: false, blocker: null, engine, url: observation.url, results, pageText: observation.text || '' };
+  return { sessionId, needUser: false, blocker: null, engine: engines.at(-1).name, url: lastObservation?.url || '', results: [], pageText: lastObservation?.text || '' };
 }
 
 /* Confirmações de ação sensível aguardando o toque do Israel na tela. */
@@ -429,9 +440,7 @@ export function createServer() {
               });
               if (web?.searchFailed && hasRemoteBrowser(b)) {
                 // Última rota: pesquisar pelo navegador real (Chrome de verdade).
-                const viaBrowser = await searchViaBrowser(b, emit, web.query, {
-                  preferGoogle: /\bgoogle\b/i.test(lastUser.content),
-                });
+                const viaBrowser = await searchViaBrowser(b, emit, web.query);
                 browserSessionId = viaBrowser.sessionId;
                 if (viaBrowser.needUser) return finishBrowser(viaBrowser, viaBrowser.sessionId);
                 if (viaBrowser.results.length) {
@@ -681,7 +690,12 @@ export function createServer() {
           }
           try {
             const headerToken = String(req.headers['x-browserless-token'] || '');
-            if (action === 'status') return send(res, 200, await nav.ensureAlive(id, { browserlessToken: headerToken }));
+            if (action === 'status') {
+              // Durante o captcha, o polling é leve: só lê o estado, sem
+              // recuperar/reabrir a sessão no meio da resolução do Israel.
+              if (info.blocker === 'captcha') return send(res, 200, nav.status(id));
+              return send(res, 200, await nav.ensureAlive(id, { browserlessToken: headerToken }));
+            }
             if (action === 'screenshot') return send(res, 200, await nav.screenshot(id, { browserlessToken: headerToken }), 'image/jpeg');
             if (action === 'text') return send(res, 200, await nav.pageText(id));
             if (action === 'observe') return send(res, 200, await nav.observe(id));
