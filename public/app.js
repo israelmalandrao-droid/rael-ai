@@ -248,7 +248,12 @@ function bubbleEl(role, text, image, sources) {
     bubble.append(img);
   }
   const span = document.createElement('span');
-  span.textContent = text || '';
+  if (role === 'assistant') {
+    span.className = 'md';
+    span.innerHTML = window.RaelMarkdown ? RaelMarkdown.renderMarkdown(text || '') : escapeHtml(text || '');
+  } else {
+    span.textContent = text || '';
+  }
   bubble.append(span);
   if (sources?.length) bubble.append(sourcesEl(sources));
   wrap.append(bubble);
@@ -416,7 +421,8 @@ async function sendChat(text, { retry = false } = {}) {
         const data = JSON.parse(dataLine.slice(5).trim());
         if (event === 'token') {
           full += data.text;
-          span.textContent = full;
+          span.className = 'md';
+          span.innerHTML = window.RaelMarkdown ? RaelMarkdown.renderMarkdown(full) : escapeHtml(full);
           scrollDown();
         } else if (event === 'browser_session') {
           sawBrowserSession = true;
@@ -516,7 +522,8 @@ async function sendChat(text, { retry = false } = {}) {
       } else throw e;
     }
     if (!full.trim()) throw new Error('A IA respondeu vazio. Tente de novo.');
-    span.textContent = full;
+    span.className = 'md';
+    span.innerHTML = window.RaelMarkdown ? RaelMarkdown.renderMarkdown(full) : escapeHtml(full);
     if (modelNote) {
       const meta = document.createElement('div');
       meta.className = 'meta';
@@ -527,7 +534,10 @@ async function sendChat(text, { retry = false } = {}) {
     saveConvs();
   } catch (e) {
     if (e.name === 'AbortError') {
-      span.textContent = full || 'Parei por aqui.';
+      if (full) {
+        span.className = 'md';
+        span.innerHTML = window.RaelMarkdown ? RaelMarkdown.renderMarkdown(full) : escapeHtml(full);
+      } else span.textContent = 'Parei por aqui.';
       if (full) { conv.messages.push({ role: 'assistant', content: full }); saveConvs(); }
     } else {
       wrap.className = 'msg error';
