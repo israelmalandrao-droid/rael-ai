@@ -1,4 +1,4 @@
-/* RAEL.AI v0.2.1 — conversa em primeiro lugar, chave no aparelho (BYOK). */
+/* RAEL.AI v0.2.2 — conversa em primeiro lugar, chave no aparelho (BYOK). */
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
@@ -91,7 +91,25 @@ async function api(path, opts = {}) {
   if (!res.ok) throw new Error(body.error || `Erro ${res.status}. Tente de novo.`);
   return body;
 }
-const byokPayload = () => (byok?.apiKey ? { byok } : {});
+/* Modelos lotados recentemente: ficam de fora por 10 min (cooldown). */
+function activeCooldowns() {
+  const map = store.get('modelCooldown', {});
+  const now = Date.now();
+  const active = Object.entries(map).filter(([, until]) => until > now);
+  if (active.length !== Object.keys(map).length) {
+    store.set('modelCooldown', Object.fromEntries(active));
+  }
+  return active.map(([model]) => model);
+}
+function markCooldowns(models) {
+  if (!models?.length) return;
+  const map = store.get('modelCooldown', {});
+  for (const m of models) map[m] = Date.now() + 10 * 60 * 1000;
+  store.set('modelCooldown', map);
+}
+const byokPayload = () => (byok?.apiKey
+  ? { byok: { ...byok, cooldownModels: activeCooldowns() } }
+  : {});
 
 /* ---------- Status ---------- */
 function refreshStatus() {
@@ -307,14 +325,23 @@ async function sendChat(text, { retry = false } = {}) {
   history[history.length - 1] = { role: 'user', content: userText, ...(sentImage ? { image: sentImage } : {}) };
 
   const { wrap, bubble, span } = bubbleEl('assistant', '');
-  span.innerHTML = '<span class="typing"><i></i><i></i><i></i></span>';
+  let full = '';
+  let waitText = 'Pensando…';
+  const waitStarted = Date.now();
+  const renderWait = () => {
+    if (full) return;
+    const secs = Math.floor((Date.now() - waitStarted) / 1000);
+    span.innerHTML = '<span class="typing"><i></i><i></i><i></i></span> '
+      + escapeHtml(waitText) + (secs >= 2 ? ` <span class="muted">${secs}s</span>` : '');
+  };
+  renderWait();
+  const waitTimer = setInterval(renderWait, 1000);
   $('#messages').append(wrap);
   scrollDown();
 
   $('#sendBtn').hidden = true;
   $('#stopBtn').hidden = false;
   chatAbort = new AbortController();
-  let full = '';
   let modelNote = '';
 
   const attempt = async () => {
@@ -347,16 +374,25 @@ async function sendChat(text, { retry = false } = {}) {
           span.textContent = full;
           scrollDown();
         } else if (event === 'status' && !full) {
-          span.innerHTML = '<span class="typing"><i></i><i></i><i></i></span> ' + escapeHtml(data.text);
+          waitText = data.text;
+          renderWait();
         } else if (event === 'done') {
           full = data.text || full;
+          markCooldowns(data.failedModels);
           if (data.fellBackFrom) {
-            modelNote = data.fallbackReason === 'busy'
-              ? `O modelo ${data.fellBackFrom} estava sobrecarregado, então quem respondeu foi o ${data.modelUsed}. Já deixei ele salvo como seu modelo.`
-              : `Usei o modelo ${data.modelUsed} (o ${data.fellBackFrom} não estava disponível na sua chave).`;
-            if (byok) { byok.model = data.modelUsed; store.set('byok', byok); refreshStatus(); syncKeyForm(); }
+            modelNote = data.fallbackReason === 'unavailable'
+              ? `Usei o modelo ${data.modelUsed} (o ${data.fellBackFrom} não estava disponível na sua chave).`
+              : `O modelo ${data.fellBackFrom} estava lotado, então quem respondeu foi o ${data.modelUsed}. Já deixei ele salvo como seu modelo.`;
+          }
+          // O modelo que respondeu (rápido) fica salvo para a próxima mensagem.
+          if (byok && data.modelUsed && byok.model !== data.modelUsed) {
+            byok.model = data.modelUsed;
+            store.set('byok', byok);
+            refreshStatus();
+            syncKeyForm();
           }
         } else if (event === 'error') {
+          markCooldowns(data.failedModels);
           throw Object.assign(new Error(data.text), { code: data.code });
         }
       }
@@ -370,7 +406,8 @@ async function sendChat(text, { retry = false } = {}) {
       // Servidor gratuito acordando (cold start): espera e tenta 1 vez.
       const networkish = e.name === 'TypeError' || /fetch|network|servidor respondeu 5/i.test(e.message);
       if (networkish && !full && !chatAbort.signal.aborted) {
-        span.innerHTML = '<span class="typing"><i></i><i></i><i></i></span> O servidor gratuito estava dormindo, acordando ele para você…';
+        waitText = 'O servidor gratuito estava dormindo, acordando ele para você…';
+        renderWait();
         await new Promise(r => setTimeout(r, 8000));
         await attempt();
       } else throw e;
@@ -401,6 +438,7 @@ async function sendChat(text, { retry = false } = {}) {
           : {});
     }
   } finally {
+    clearInterval(waitTimer);
     $('#sendBtn').hidden = false;
     $('#stopBtn').hidden = true;
     chatAbort = null;
@@ -543,6 +581,7 @@ $('#saveKeyBtn').onclick = async () => {
 $('#removeKeyBtn').onclick = () => {
   byok = null;
   store.del('byok');
+  store.del('modelCooldown');
   $('#keyInput').value = '';
   $('#keyResult').hidden = true;
   refreshStatus();
@@ -724,7 +763,7 @@ $('#saveTokenBtn').onclick = () => {
 };
 $('#wipeBtn').onclick = () => {
   if (!confirm('Apagar chave, conversas e projetos salvos neste aparelho?')) return;
-  ['byok', 'conversations', 'currentId', 'projects', 'adminToken'].forEach(k => store.del(k));
+  ['byok', 'conversations', 'currentId', 'projects', 'adminToken', 'modelCooldown'].forEach(k => store.del(k));
   byok = null; conversations = []; currentId = null; projects = [];
   $('#keyInput').value = '';
   refreshStatus(); renderMessages(); renderProjectLists(); renderHistory();
@@ -874,8 +913,8 @@ async function init() {
     presets = [{
       id: 'gemini', name: 'Google Gemini', badge: 'Grátis', type: 'gemini',
       baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-      defaultModel: 'gemini-3.8-flash',
-      models: ['gemini-3.8-flash', 'gemini-4-hydrogen', 'gemini-3.6-flash', 'gemini-3.5-flash-lite'],
+      defaultModel: 'gemini-3.5-flash-lite',
+      models: ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-4-hydrogen'],
       docs: 'https://aistudio.google.com/apikey',
       hint: 'Chave gratuita no Google AI Studio, sem cartão.',
     }];
