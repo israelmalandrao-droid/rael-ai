@@ -1,150 +1,246 @@
 <!doctype html>
 <html lang="pt-BR">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RAEL.AI</title><link rel="stylesheet" href="styles.css">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#6d28d9">
+<title>RAEL.AI — sua IA</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>">
+<link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<header>
-  <div class="brand">⚡ RAEL.AI</div>
-  <nav id="tabs">
-    <button data-tab="chat" class="active">Chat</button>
-    <button data-tab="providers">Modelos e provedores</button>
-    <button data-tab="browser">Navegador da IA</button>
-    <button data-tab="builder">Construtor de Sites</button>
-    <button data-tab="android">Android</button>
-    <button data-tab="images">Imagens</button>
-    <button data-tab="settings">Configurações</button>
-  </nav>
-  <button id="themeBtn" title="Tema claro/escuro">🌙</button>
+
+<header class="topbar">
+  <button id="historyBtn" class="icon-btn" title="Conversas anteriores" aria-label="Conversas anteriores">☰</button>
+  <div class="brand">
+    <span class="logo">⚡</span>
+    <div class="brand-text">
+      <strong>RAEL.AI</strong>
+      <small id="statusLine">preparando…</small>
+    </div>
+  </div>
+  <button id="newChatBtn" class="icon-btn" title="Nova conversa" aria-label="Nova conversa">✎</button>
 </header>
 
-<main>
-  <!-- CHAT -->
-  <section id="tab-chat" class="tab active">
-    <aside>
-      <button id="newChat" class="primary">+ Nova conversa</button>
-      <div id="convList"></div>
-    </aside>
-    <div class="chatBox">
-      <div id="chatStatus" class="status">Pronto. Configure um provedor em “Modelos e provedores” para conversar com uma IA real.</div>
-      <div id="messages"></div>
-      <div id="attachPreview"></div>
-      <form id="chatForm">
-        <label class="attach" title="Anexar imagem ou arquivo">📎<input type="file" id="fileInput" accept="image/*,.txt,.md,.json,.csv" hidden></label>
-        <textarea id="chatInput" rows="2" placeholder="Pergunte, peça uma tarefa, descreva um site ou app…"></textarea>
-        <button type="button" id="stopChat" hidden>⏹ Parar</button>
-        <button class="primary" id="sendChat">Enviar</button>
-      </form>
-    </div>
-  </section>
+<div id="banner" class="banner" hidden></div>
 
-  <!-- PROVEDORES -->
-  <section id="tab-providers" class="tab">
-    <h2>Modelos e provedores de IA</h2>
-    <p class="muted">Suas chaves são criptografadas no servidor (AES-256-GCM) e nunca voltam para o navegador. Remover um provedor apaga a chave e ela para de ser usada na hora.</p>
-    <form id="providerForm" class="card">
-      <input type="hidden" id="pId">
-      <label>Preset<select id="pPreset"></select></label>
-      <label>Nome<input id="pName" required></label>
-      <label>Tipo<select id="pType"><option value="openai">Compatível OpenAI</option><option value="gemini">Google Gemini</option><option value="anthropic">Anthropic Claude</option></select></label>
-      <label>URL oficial da API<input id="pBaseUrl" required placeholder="https://api.openai.com/v1"></label>
-      <label>Modelo<input id="pModel" required></label>
-      <label>Chave de API<input id="pKey" type="password" autocomplete="off" placeholder="Cole aqui — vai direto para o servidor criptografado"></label>
-      <label class="check"><input type="checkbox" id="pDefault"> Modelo padrão</label>
-      <label class="check"><input type="checkbox" id="pEnabled" checked> Ativo</label>
-      <div class="row"><button class="primary">Salvar provedor</button><button type="button" id="pCancel">Limpar</button></div>
-      <p id="providerMsg" class="status"></p>
-    </form>
-    <div id="providerList"></div>
-  </section>
+<aside id="historyPanel" class="history-panel" hidden>
+  <div class="history-head">
+    <strong>Suas conversas</strong>
+    <button id="historyClose" class="icon-btn" aria-label="Fechar">✕</button>
+  </div>
+  <button id="historyNew" class="btn primary block">+ Nova conversa</button>
+  <div id="historyList" class="history-list"></div>
+  <p class="muted small">As conversas ficam salvas neste aparelho.</p>
+</aside>
+<div id="scrim" class="scrim" hidden></div>
 
-  <!-- NAVEGADOR -->
-  <section id="tab-browser" class="tab">
-    <h2>Navegador da IA</h2>
-    <p class="muted">Sessão real de Chromium no servidor (Playwright). A tela abaixo é screenshot ao vivo da sessão que executa as ações. CAPTCHA/login: pause, assuma o controle e resolva você mesmo — a RAEL.AI não contorna segurança.</p>
-    <div class="row wrap">
-      <button id="bStart" class="primary">▶ Iniciar sessão</button>
-      <input id="bUrl" placeholder="https://exemplo.com" size="34">
-      <button id="bGo">Abrir URL</button>
-      <button id="bBack">← Voltar</button><button id="bReload">↻ Recarregar</button>
-      <button id="bPause">⏸ Pausar IA</button>
-      <button id="bTake" class="warn">🖐 Assumir controle</button>
-      <button id="bGive" hidden>🤖 Devolver controle à IA</button>
-      <button id="bStop" class="danger">⏹ Encerrar sessão</button>
-    </div>
-    <form id="bInstruct" class="row wrap">
-      <input id="bInstruction" placeholder='Instrução: ex. "abra https://example.com e resuma" ou "pesquise preços de fone bluetooth"' size="60">
-      <button class="primary">Executar com a IA</button>
-    </form>
-    <div id="bStatus" class="status">Nenhuma sessão ativa.</div>
-    <div class="browserWrap">
-      <img id="bScreen" alt="Tela do navegador remoto" tabindex="0">
-      <div>
-        <h3>Abas</h3><div id="bTabs"></div>
-        <button id="bNewTab">+ Nova aba</button>
-        <h3>Digitar (modo manual)</h3>
-        <div class="row"><input id="bType" placeholder="Texto para digitar na página"><button id="bTypeBtn">Digitar</button><button id="bEnter">Enter</button></div>
-        <p class="muted">No modo manual, clique direto na imagem da tela para clicar na página; role com a rodinha sobre a imagem.</p>
-        <h3>Histórico de ações</h3><ol id="bHistory" class="history"></ol>
+<main id="main">
+  <!-- ============ CONVERSA ============ -->
+  <section id="view-chat" class="view active">
+    <div id="messages" class="messages" aria-live="polite"></div>
+
+    <div id="emptyState" class="empty">
+      <div class="empty-logo">⚡</div>
+      <h1>Oi! Eu sou a RAEL.AI</h1>
+      <p id="emptyHint">Pergunte qualquer coisa, peça um texto, uma ideia ou ajuda com um site.</p>
+      <div class="suggestions">
+        <button class="chip" data-suggest="Me ajude a escrever uma mensagem de aniversário bem bonita">🎂 Mensagem de aniversário</button>
+        <button class="chip" data-suggest="Me dê 5 ideias para ganhar uma renda extra com o celular">💡 Ideias de renda extra</button>
+        <button class="chip" data-suggest="Explique de um jeito simples o que é inteligência artificial">🤖 O que é IA?</button>
+        <button class="chip" data-suggest="Monte um roteiro de estudos de 7 dias para aprender inglês básico">📚 Roteiro de estudos</button>
       </div>
+      <button id="emptyKeyBtn" class="btn primary big" hidden>🔑 Colar minha chave gratuita</button>
+    </div>
+
+    <div id="attachPreview" class="attach-preview" hidden></div>
+
+    <form id="composer" class="composer">
+      <label class="round-btn attach-btn" title="Anexar imagem ou arquivo" aria-label="Anexar">
+        +
+        <input type="file" id="fileInput" accept="image/*,.txt,.md,.json,.csv" hidden>
+      </label>
+      <textarea id="chatInput" rows="1" placeholder="Mensagem…" autocomplete="off"></textarea>
+      <button type="button" id="stopBtn" class="round-btn stop" hidden aria-label="Parar">■</button>
+      <button type="submit" id="sendBtn" class="round-btn send" aria-label="Enviar">↑</button>
+    </form>
+  </section>
+
+  <!-- ============ CHAVE DE IA ============ -->
+  <section id="view-key" class="view scroll">
+    <h2>🔑 Chave de IA</h2>
+    <p class="lead">É isso que faz a RAEL.AI conversar de verdade. A chave do <strong>Gemini é gratuita</strong> e não pede cartão.</p>
+
+    <div id="keyStatus" class="card status-card" hidden></div>
+
+    <h3>1. Escolha a IA</h3>
+    <div id="presetGrid" class="preset-grid"></div>
+
+    <h3>2. Cole sua chave</h3>
+    <div class="card">
+      <p id="presetHint" class="muted"></p>
+      <p id="presetDocsWrap"><a id="presetDocs" href="#" target="_blank" rel="noopener">Pegar minha chave gratuita ↗</a></p>
+      <label class="field">Chave de API
+        <span class="key-row">
+          <input id="keyInput" type="password" autocomplete="off" placeholder="Cole a chave aqui">
+          <button type="button" id="keyShow" class="btn ghost">Mostrar</button>
+        </span>
+      </label>
+      <label class="field">Modelo
+        <select id="modelSelect"></select>
+      </label>
+      <label class="field" id="customModelWrap" hidden>Nome do modelo
+        <input id="customModel" placeholder="ex.: gemini-3.8-flash">
+      </label>
+      <details class="advanced">
+        <summary>Opções avançadas</summary>
+        <label class="field">URL da API
+          <input id="baseUrlInput" placeholder="https://…">
+        </label>
+      </details>
+      <button id="saveKeyBtn" class="btn primary big block">Salvar e testar</button>
+      <p id="keyResult" class="result" hidden></p>
+      <button id="removeKeyBtn" class="btn danger-ghost block" hidden>Apagar chave deste aparelho</button>
+    </div>
+
+    <div class="card warn-card">
+      <strong>🔒 Onde sua chave fica?</strong>
+      <p>Só neste aparelho/navegador. Ela vai junto de cada mensagem por conexão segura (HTTPS) para a IA responder, e o servidor <strong>não guarda</strong> sua chave. Não compartilhe sua chave com ninguém — nem aqui no chat comigo.</p>
     </div>
   </section>
 
-  <!-- CONSTRUTOR -->
-  <section id="tab-builder" class="tab">
-    <h2>Construtor de Sites e Aplicações</h2>
+  <!-- ============ SITES ============ -->
+  <section id="view-sites" class="view scroll">
+    <h2>🌐 Criar site</h2>
+    <p class="lead">Descreva o site e a RAEL.AI monta os arquivos de verdade, com prévia e download.</p>
     <form id="siteForm" class="card">
-      <label>Descreva o site<textarea id="siteDesc" rows="3" placeholder="Ex.: Crie um site para minha loja de acessórios para celular, com catálogo, contato, layout profissional e botão de WhatsApp"></textarea></label>
-      <label class="check"><input type="checkbox" id="siteUseAi"> Usar o provedor de IA configurado para gerar o HTML (senão, template inteligente local)</label>
-      <button class="primary">Gerar site</button><p id="siteMsg" class="status"></p>
+      <label class="field">Como é o site?
+        <textarea id="siteDesc" rows="3" placeholder="Ex.: site para minha loja de acessórios de celular, com catálogo, preços e botão de WhatsApp"></textarea>
+      </label>
+      <label class="check"><input type="checkbox" id="siteUseAi" checked> Desenhar com a minha IA (usa sua chave)</label>
+      <button class="btn primary big block" id="siteBtn">Criar site</button>
+      <p id="siteMsg" class="result" hidden></p>
     </form>
-    <div id="siteProjects"></div>
-    <div id="siteEditor" hidden>
-      <h3 id="editorTitle"></h3>
-      <div class="row wrap"><select id="editorFile"></select><button id="editorSave" class="primary">Salvar (cria versão)</button>
-      <a id="editorDownload" class="btn" href="#">⬇ Baixar projeto .zip</a><span id="editorVersions" class="muted"></span></div>
-      <div class="editorGrid"><textarea id="editorCode" spellcheck="false"></textarea>
-      <iframe id="editorPreview" sandbox="allow-scripts allow-same-origin" title="Pré-visualização"></iframe></div>
-    </div>
+    <div id="siteResult"></div>
+    <h3>Meus sites</h3>
+    <div id="siteList" class="project-list"></div>
   </section>
 
-  <!-- ANDROID -->
-  <section id="tab-android" class="tab">
-    <h2>Criador de Aplicativos Android</h2>
-    <p class="muted">Gera o projeto Kotlin/Gradle completo e exportável, com workflow do GitHub Actions que compila o APK debug e entrega como artefato. O APK só existe após a compilação no CI (ou local com Android SDK) — aqui você baixa o código-fonte pronto.</p>
+  <!-- ============ ANDROID ============ -->
+  <section id="view-android" class="view scroll">
+    <h2>📱 Criar app Android</h2>
+    <p class="lead">Gera o projeto completo do aplicativo (código Kotlin) pronto para compilar o APK no GitHub Actions.</p>
     <form id="androidForm" class="card">
-      <label>Descreva o aplicativo<textarea id="androidDesc" rows="3" placeholder="Ex.: App chamado Lista Fácil para organizar tarefas com contador"></textarea></label>
-      <button class="primary">Gerar projeto Android</button><p id="androidMsg" class="status"></p>
+      <label class="field">Como é o aplicativo?
+        <textarea id="androidDesc" rows="3" placeholder="Ex.: app chamado Lista Fácil para organizar tarefas do dia"></textarea>
+      </label>
+      <button class="btn primary big block" id="androidBtn">Criar projeto do app</button>
+      <p id="androidMsg" class="result" hidden></p>
     </form>
-    <div id="androidProjects"></div>
+    <div id="androidResult"></div>
+    <h3>Meus aplicativos</h3>
+    <div id="androidList" class="project-list"></div>
   </section>
 
-  <!-- IMAGENS -->
-  <section id="tab-images" class="tab">
-    <h2>Imagens</h2>
+  <!-- ============ IMAGENS ============ -->
+  <section id="view-images" class="view scroll">
+    <h2>🖼️ Imagens</h2>
     <div class="card">
+      <h3>Analisar uma imagem</h3>
+      <p class="muted">Na conversa, toque no <strong>+</strong>, anexe a foto e pergunte. Funciona com a chave gratuita do Gemini.</p>
+      <button class="btn primary block" data-goto="chat">Ir para a conversa</button>
+    </div>
+    <form id="imageForm" class="card">
       <h3>Gerar imagem</h3>
-      <p class="muted">Requer provedor compatível com OpenAI com modelo de imagem (ex.: OpenAI). Sem isso, a RAEL.AI avisa — não simula geração.</p>
-      <div class="row wrap"><input id="imgPrompt" placeholder="Descreva a imagem" size="44"><input id="imgModel" value="gpt-image-1" size="16"><button id="imgGen" class="primary">Gerar</button></div>
-      <p id="imgMsg" class="status"></p><div id="imgOut"></div>
-    </div>
+      <p class="muted">Precisa de um provedor com modelo de imagem (ex.: OpenAI). Com o Gemini gratuito a RAEL.AI avisa — não finge que gerou.</p>
+      <label class="field">Descreva a imagem
+        <input id="imgPrompt" placeholder="Ex.: um pôr do sol na praia, desenho colorido">
+      </label>
+      <label class="field">Modelo de imagem
+        <input id="imgModel" value="gpt-image-1">
+      </label>
+      <button class="btn primary big block" id="imgBtn">Gerar imagem</button>
+      <p id="imgMsg" class="result" hidden></p>
+      <div id="imgOut"></div>
+    </form>
+  </section>
+
+  <!-- ============ AJUSTES ============ -->
+  <section id="view-settings" class="view scroll">
+    <h2>⚙️ Ajustes</h2>
     <div class="card">
-      <h3>Analisar imagem</h3>
-      <p class="muted">Anexe uma imagem no Chat (📎) e pergunte — funciona com modelos de visão (GPT-4o, Gemini, Claude).</p>
+      <div class="row-between"><span>Tema</span>
+        <button id="themeBtn" class="btn ghost">🌙 Escuro</button>
+      </div>
+      <div class="row-between"><span>Servidor</span><span id="healthLine" class="muted">verificando…</span></div>
+      <div class="row-between"><span>Versão</span><span class="muted">RAEL.AI 0.2.0</span></div>
+    </div>
+
+    <div class="card">
+      <h3>Navegador da IA</h3>
+      <p class="muted">Abre sites de verdade no servidor e resume para você. No plano gratuito ele pode não ligar (pouca memória) — se falhar, a RAEL.AI avisa.</p>
+      <button class="btn block" data-goto="browser">Abrir navegador da IA</button>
+    </div>
+
+    <details class="card advanced">
+      <summary>Avançado: token do servidor</summary>
+      <p class="muted">Só para quem administra o servidor (provedores salvos no servidor e navegador da IA). Para conversar você <strong>não</strong> precisa disso — basta a chave na tela “Chave de IA”.</p>
+      <label class="field">Token (RAEL_ADMIN_TOKEN)
+        <input id="adminToken" type="password" autocomplete="off" placeholder="Cole o token do servidor">
+      </label>
+      <button id="saveTokenBtn" class="btn primary block">Salvar token neste aparelho</button>
+    </details>
+
+    <div class="card">
+      <h3>Apagar meus dados deste aparelho</h3>
+      <p class="muted">Apaga a chave, as conversas e a lista de projetos salvos neste navegador.</p>
+      <button id="wipeBtn" class="btn danger-ghost block">Apagar tudo deste aparelho</button>
     </div>
   </section>
 
-  <!-- CONFIG -->
-  <section id="tab-settings" class="tab">
-    <h2>Configurações</h2>
+  <!-- ============ NAVEGADOR ============ -->
+  <section id="view-browser" class="view scroll">
+    <h2>🧭 Navegador da IA</h2>
+    <p class="lead">Sessão real de navegador no servidor. Você vê a tela, pode pausar e assumir o controle. Login e CAPTCHA são sempre com você — a RAEL.AI não contorna segurança.</p>
     <div class="card">
-      <label>Token de acesso (RAEL_ADMIN_TOKEN, se o servidor exigir)<input id="adminToken" type="password" autocomplete="off"></label>
-      <button id="saveToken" class="primary">Salvar token neste navegador</button>
-      <p class="muted">O token fica só no seu navegador e é enviado nas chamadas à API do seu servidor.</p>
+      <div class="btn-row">
+        <button id="bStart" class="btn primary">▶ Iniciar</button>
+        <button id="bPause" class="btn">⏸ Pausar</button>
+        <button id="bTake" class="btn warn">🖐 Assumir controle</button>
+        <button id="bGive" class="btn" hidden>🤖 Devolver à IA</button>
+        <button id="bStop" class="btn danger-ghost">⏹ Encerrar</button>
+      </div>
+      <form id="bGotoForm" class="inline-form">
+        <input id="bUrl" placeholder="https://exemplo.com" inputmode="url">
+        <button class="btn">Abrir</button>
+      </form>
+      <form id="bInstructForm" class="inline-form">
+        <input id="bInstruction" placeholder="Peça: pesquise preços de fone bluetooth">
+        <button class="btn primary">Pedir à IA</button>
+      </form>
+      <p id="bStatus" class="result">Nenhuma sessão ativa.</p>
+      <img id="bScreen" class="browser-screen" alt="Tela do navegador da IA" hidden>
+      <div class="inline-form">
+        <input id="bType" placeholder="Digitar na página (modo manual)">
+        <button id="bTypeBtn" class="btn">Digitar</button>
+        <button id="bEnter" class="btn">Enter</button>
+      </div>
+      <p class="muted small">No modo manual, toque na imagem da tela para clicar na página.</p>
     </div>
-    <div class="card"><h3>Status do servidor</h3><pre id="health">…</pre><button id="refreshHealth">Atualizar</button></div>
   </section>
 </main>
+
+<nav class="tabbar" aria-label="Navegação">
+  <button data-view="chat" class="active"><span>💬</span>Conversa</button>
+  <button data-view="key"><span>🔑</span>Chave de IA</button>
+  <button data-view="sites"><span>🌐</span>Sites</button>
+  <button data-view="android"><span>📱</span>Android</button>
+  <button data-view="images"><span>🖼️</span>Imagens</button>
+  <button data-view="settings"><span>⚙️</span>Ajustes</button>
+</nav>
+
+<div id="toast" class="toast" hidden></div>
+
 <script src="app.js"></script>
-</body></html>
+</body>
+</html>
