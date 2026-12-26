@@ -1,4 +1,4 @@
-/* RAEL.AI v0.2 — conversa em primeiro lugar, chave no aparelho (BYOK). */
+/* RAEL.AI v0.2.1 — conversa em primeiro lugar, chave no aparelho (BYOK). */
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
@@ -278,7 +278,7 @@ function clearAttachment() {
 
 $('#stopBtn').onclick = () => chatAbort?.abort();
 
-async function sendChat(text) {
+async function sendChat(text, { retry = false } = {}) {
   if (!byok?.apiKey) {
     banner('Falta sua chave de IA para eu responder. Cole a chave gratuita do Gemini — leva 1 minuto.', {
       actionLabel: 'Colar chave',
@@ -290,14 +290,17 @@ async function sendChat(text) {
   hideBanner();
   const conv = currentConv();
   const userText = attachment?.text ? `${text}\n\n[Arquivo ${attachment.name}]\n${attachment.text}` : text;
-  const userMsg = { role: 'user', content: text, imageThumb: attachment?.image || undefined };
-  conv.messages.push(userMsg);
-  if (conv.title === 'Nova conversa') conv.title = text.slice(0, 48) || 'Conversa com imagem';
-  saveConvs();
-  $('#emptyState').hidden = true;
-  $('#messages').append(bubbleEl('user', text, attachment?.image).wrap);
-  const sentImage = attachment?.image;
-  clearAttachment();
+  let sentImage;
+  if (!retry) {
+    const userMsg = { role: 'user', content: text, imageThumb: attachment?.image || undefined };
+    conv.messages.push(userMsg);
+    if (conv.title === 'Nova conversa') conv.title = text.slice(0, 48) || 'Conversa com imagem';
+    saveConvs();
+    $('#emptyState').hidden = true;
+    $('#messages').append(bubbleEl('user', text, attachment?.image).wrap);
+    sentImage = attachment?.image;
+    clearAttachment();
+  }
   scrollDown();
 
   const history = conv.messages.slice(-20).map(m => ({ role: m.role, content: m.content }));
@@ -348,7 +351,9 @@ async function sendChat(text) {
         } else if (event === 'done') {
           full = data.text || full;
           if (data.fellBackFrom) {
-            modelNote = `Usei o modelo ${data.modelUsed} (o ${data.fellBackFrom} não estava disponível na sua chave).`;
+            modelNote = data.fallbackReason === 'busy'
+              ? `O modelo ${data.fellBackFrom} estava sobrecarregado, então quem respondeu foi o ${data.modelUsed}. Já deixei ele salvo como seu modelo.`
+              : `Usei o modelo ${data.modelUsed} (o ${data.fellBackFrom} não estava disponível na sua chave).`;
             if (byok) { byok.model = data.modelUsed; store.set('byok', byok); refreshStatus(); syncKeyForm(); }
           }
         } else if (event === 'error') {
@@ -388,9 +393,12 @@ async function sendChat(text) {
       wrap.className = 'msg error';
       span.textContent = '⚠️ ' + e.message;
       const needsKey = e.code === 'no_key' || e.code === 'invalid_key';
+      const canRetry = ['all_models_busy', 'provider_down', 'rate_limit', 'timeout', 'network'].includes(e.code);
       banner(e.message, needsKey
         ? { actionLabel: 'Abrir Chave de IA', onAction: () => showView('key') }
-        : {});
+        : canRetry
+          ? { actionLabel: 'Tentar de novo', onAction: () => { wrap.remove(); sendChat(text, { retry: true }); } }
+          : {});
     }
   } finally {
     $('#sendBtn').hidden = false;
