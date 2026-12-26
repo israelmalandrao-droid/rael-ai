@@ -178,3 +178,11 @@ Dockerfile         backend + Chromium para container/VM
 - Controle manual do navegador espelhado corrigido para celular: toque curto clica no ponto certo (com marcador visual), arrastar o dedo rola a página remota sem rolar a RAEL.AI junto, e tocar num campo seleciona o campo para digitar.
 - Digitação em tempo real pelo campo “Digitar na página” (oculto por padrão, bom para senha), com acentos, botão **⌫ Apagar** e **Enter ⏎**. Se nenhum campo estiver selecionado, ela avisa para tocar primeiro no campo da página.
 - 47/47 testes passando.
+
+## v0.3.3
+
+- Pesquisa na web em cadeia: se um buscador recusa o servidor gratuito, ela tenta o próximo — Mojeek → DuckDuckGo → Brave Search → Ecosia → Bing → Yahoo Search → DuckDuckGo Lite → Startpage — com idioma pt-BR e timeout curto por rota.
+- Se todas as rotas recusarem e o navegador real (Browserless) estiver ativado, ela pesquisa no Google/Bing pelo Chrome de verdade e responde citando as fontes; captcha/consentimento pausa para você assumir o controle.
+- Atalhos de sites conhecidos: “Pesquise Facebook no Google”, “abra o YouTube”, “entre no meu Gmail” abrem direto o endereço oficial no navegador real (ou no leitor, sem token), sem depender de buscador.
+- Respostas formatadas de verdade no chat: **negrito**, listas, títulos e links clicáveis, sem `**` cru e sem HTML do modelo virar código na tela.
+- 52/52 testes passando.
