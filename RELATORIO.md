@@ -1,3 +1,45 @@
+# RAEL.AI — Relatório v0.2.1 (26/12/2026)
+
+## Correção do erro 503 no primeiro “Oi”
+
+O Israel testou a v0.2.0 no celular: visual novo OK, chave Gemini salva
+(status verde `Google Gemini · gemini-3.8-flash`), mas o chat retornou duas
+vezes “O Google Gemini está com problema no momento (erro 503)” — o modelo
+gratuito estava sobrecarregado e a RAEL.AI desistia na primeira tentativa.
+
+**O que mudou:**
+
+- **Troca automática de modelo no chat e no teste de chave**: em 503/500
+  (sobrecarga), 429 (limite gratuito), timeout ou 404 (modelo indisponível),
+  tenta os próximos modelos equivalentes sozinha — Gemini:
+  `3.8-flash → 3.6-flash → 3.5-flash-lite → 3.1-flash-lite → 2.5-flash-lite`
+  (máx. 5 tentativas, sem repetir, timeout de 30s até o primeiro pedaço da
+  resposta, espera curta entre tentativas). Outros provedores usam a lista de
+  modelos do preset; sem lista, uma segunda chance no mesmo modelo.
+- **Aviso discreto + modelo salvo**: quando outro modelo responde, a conversa
+  mostra “O modelo X estava sobrecarregado, então quem respondeu foi o Y. Já
+  deixei ele salvo como seu modelo” e a configuração no aparelho é atualizada
+  (chave mantida). Durante a troca, o indicador mostra “Tentando com Y…”.
+- **Teste de chave de verdade**: “Salvar e testar” agora manda um “oi” curto;
+  se o modelo estiver lotado, já devolve o modelo que respondeu. Se todos
+  estiverem lotados, a chave (válida) é salva mesmo assim, com aviso.
+- **Se todos falharem**: mensagem simples (“Os modelos do Google Gemini estão
+  sobrecarregados neste momento — tentei 5 modelos…”) com botão
+  **Tentar de novo** que reenvia a mesma mensagem sem duplicar a bolha.
+- Se já chegou texto da resposta, não troca de modelo (evita duplicar).
+
+**Testes:** `npm test` **24/24** (6 novos com provedor fake local: cadeia de
+fallback sem repetição; 503 → próximo responde e avisa; 429+503 → terceiro
+responde; todos 503 → erro amigável `all_models_busy`; teste de chave com 503
+devolve o modelo que respondeu; teste com todos ocupados salva e avisa).
+Sem chave real, nada publicado nesta etapa.
+
+**Arquivos alterados em relação à v0.2.0:** `src/providers.mjs`,
+`src/server.mjs`, `public/app.js`, `test/app.test.mjs`, `package.json`,
+`README.md`, `RELATORIO.md`.
+
+---
+
 # RAEL.AI — Relatório v0.2.0 (26/12/2026)
 
 ## Por que a v0.1 não funcionou para o Israel (diagnóstico)

@@ -4,7 +4,7 @@ Sua IA em português brasileiro: conversa, criação de sites, projeto de aplica
 Android, imagens e navegador da IA. Código real e executável — sem respostas
 simuladas: sem chave configurada, a RAEL.AI avisa o que falta em vez de fingir.
 
-## Como usar (v0.2 — simples, sem token)
+## Como usar (v0.2.1 — simples, sem token)
 
 1. Abra a RAEL.AI (no Render: a URL do serviço; local: `http://localhost:3000`).
 2. Toque em **Chave de IA** → **Google Gemini (Grátis)** → **Pegar minha chave
@@ -21,8 +21,13 @@ precisar de token de administrador. Não compartilhe sua chave com ninguém.
 
 - Modelo padrão do Gemini: `gemini-3.8-flash` (nível gratuito atual), com opções
   Flash recentes e campo para digitar outro modelo.
-- Se o modelo escolhido não existir na sua chave, a RAEL.AI troca sozinha para um
-  modelo Flash disponível e avisa qual usou.
+- Se o modelo escolhido não existir na sua chave **ou estiver sobrecarregado**
+  (erro 503/500) ou no limite gratuito (429), a RAEL.AI troca sozinha para os
+  próximos modelos gratuitos equivalentes (Gemini: 3.8-flash → 3.6-flash →
+  3.5-flash-lite → 3.1-flash-lite → 2.5-flash-lite), avisa qual respondeu e
+  deixa esse modelo salvo para a próxima mensagem. Vale também no
+  **Salvar e testar**. Se todos estiverem lotados, aparece o aviso com botão
+  **Tentar de novo**.
 - Conversas e lista de projetos também ficam no aparelho.
 - Erros aparecem em português simples: chave inválida, modelo indisponível, limite
   do plano gratuito, servidor acordando (com nova tentativa automática).
