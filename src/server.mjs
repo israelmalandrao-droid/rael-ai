@@ -8,7 +8,7 @@ import * as nav from './browser.mjs';
 import { generateSite, generateAndroid } from './generators.mjs';
 import { zipDirectory } from './zip.mjs';
 
-export const VERSION = '0.2.1';
+export const VERSION = '0.2.2';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PUBLIC = path.join(ROOT, 'public');
@@ -148,14 +148,14 @@ export function createServer() {
             const messages = (b.messages || []).slice(-30).map(m => ({ role: m.role, content: String(m.content || '').slice(0, 20000), image: m.image }));
             if (!messages.length) throw new ProviderError('Mensagem vazia.', { code: 'empty' });
             const provider = resolveProvider(db, b, req);
-            emit('status', { text: `Consultando ${provider.name} (${provider.model})…` });
+            emit('status', { text: 'Pensando…' });
             const r = await chatWithFallback(provider, messages, t => emit('token', { text: t }), {
               signal: ctrl.signal,
               onStatus: (text) => emit('status', { text }),
             });
-            emit('done', { text: r.text, modelUsed: r.modelUsed, fellBackFrom: r.fellBackFrom, fallbackReason: r.fallbackReason, attempts: r.attempts });
+            emit('done', { text: r.text, modelUsed: r.modelUsed, fellBackFrom: r.fellBackFrom, fallbackReason: r.fallbackReason, attempts: r.attempts, failedModels: r.failedModels || [] });
           } catch (e) {
-            if (e.name !== 'AbortError') emit('error', { text: e.message, code: e.code || 'error' });
+            if (e.name !== 'AbortError') emit('error', { text: e.message, code: e.code || 'error', failedModels: e.failedModels || [] });
           }
           return res.end();
         }

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { decryptSecret } from './store.mjs';
 
 /**
@@ -10,30 +11,43 @@ import { decryptSecret } from './store.mjs';
  *    protegido pelo RAEL_ADMIN_TOKEN.
  */
 
+/** Velocidade primeiro: os Flash-Lite gratuitos respondem mais rápido e
+ *  costumam ter fila menor que os Flash grandes em horário de pico. */
 export const GEMINI_FREE_MODELS = [
-  'gemini-3.8-flash',
-  'gemini-4-hydrogen',
-  'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-2.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen',
 ];
 
 /**
- * Ordem de troca automática quando um modelo está sobrecarregado (503/500),
- * no limite gratuito (429) ou indisponível na chave (404): do Flash mais
- * novo para os Flash-Lite mais leves, que costumam ter fila menor.
+ * Ordem de tentativa no chat: Flash-Lite rápidos primeiro; os Flash grandes
+ * (que o Israel viu lotados: 3.8 ↔ 3.6) só entram se os lite falharem.
  */
 export const GEMINI_FALLBACK_MODELS = [
-  'gemini-3.8-flash',
-  'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-2.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
 ];
 
+export const GEMINI_DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+
+/** Identidade da RAEL.AI, enviada como system prompt a todo provedor. */
+export const RAEL_SYSTEM_PROMPT = [
+  'Você é a RAEL.AI, uma assistente de IA criada pelo Israel.',
+  'Se perguntarem seu nome, responda que você se chama RAEL.AI e foi criada pelo Israel.',
+  'Responda em português brasileiro, de forma prestativa, direta e amigável, sem enrolação.',
+  'Seja honesta sobre o que você não sabe ou não consegue fazer: não invente capacidades,',
+  'não finja ter navegado na internet, gerado arquivos ou executado ações que não executou.',
+  'Quando pedirem código ou um arquivo, entregue o que foi pedido, sem texto extra desnecessário.',
+].join(' ');
+
 export const PRESETS = [
-  { id: 'gemini', name: 'Google Gemini', badge: 'Grátis', type: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', defaultModel: 'gemini-3.8-flash', models: GEMINI_FREE_MODELS, docs: 'https://aistudio.google.com/apikey', hint: 'Chave gratuita no Google AI Studio, sem cartão.' },
+  { id: 'gemini', name: 'Google Gemini', badge: 'Grátis', type: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', defaultModel: GEMINI_DEFAULT_MODEL, models: GEMINI_FREE_MODELS, docs: 'https://aistudio.google.com/apikey', hint: 'Chave gratuita no Google AI Studio, sem cartão.' },
   { id: 'groq', name: 'Groq', badge: 'Grátis', type: 'openai', baseUrl: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile', models: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'], docs: 'https://console.groq.com/keys', hint: 'Chave gratuita no console da Groq.' },
   { id: 'openrouter', name: 'OpenRouter', badge: '', type: 'openai', baseUrl: 'https://openrouter.ai/api/v1', defaultModel: 'openai/gpt-4o-mini', models: [], docs: 'https://openrouter.ai/keys', hint: 'Vários modelos com uma chave só.' },
   { id: 'openai', name: 'OpenAI', badge: '', type: 'openai', baseUrl: 'https://api.openai.com/v1', defaultModel: 'gpt-4o-mini', models: ['gpt-4o-mini', 'gpt-4o'], docs: 'https://platform.openai.com/api-keys', hint: 'ChatGPT via API (pago por uso).' },
@@ -47,10 +61,11 @@ export const PRESETS = [
 const trim = (u) => String(u || '').replace(/\/+$/, '');
 
 export class ProviderError extends Error {
-  constructor(message, { status = 0, code = 'provider_error' } = {}) {
+  constructor(message, { status = 0, code = 'provider_error', failedModels = [] } = {}) {
     super(message);
     this.status = status;
     this.code = code;
+    this.failedModels = failedModels;
   }
 }
 
@@ -108,7 +123,8 @@ function keyOf(p) {
 export function pickFlashModel(models) {
   const list = (models || []).map(m => String(m).replace(/^models\//, ''));
   for (const wanted of GEMINI_FREE_MODELS) if (list.includes(wanted)) return wanted;
-  const flash = list.find(m => /flash/i.test(m) && !/image|tts|live|embedding|audio/i.test(m));
+  const flash = list.find(m => /flash-lite/i.test(m) && !/image|tts|live|embedding|audio/i.test(m))
+    || list.find(m => /flash/i.test(m) && !/image|tts|live|embedding|audio/i.test(m));
   if (flash) return flash;
   return list.find(m => /gemini/i.test(m) && !/image|tts|live|embedding|audio/i.test(m)) || null;
 }
@@ -117,17 +133,17 @@ export async function listModels(p) {
   const key = keyOf(p), base = trim(p.baseUrl);
   if (!base) throw new ProviderError('URL da API não configurada.', { code: 'no_base_url' });
   if (p.type === 'gemini') {
-    const j = await fetchJson(`${base}/models?key=${encodeURIComponent(key)}`, {}, 30000, p.name || 'Google Gemini');
+    const j = await fetchJson(`${base}/models?key=${encodeURIComponent(key)}`, {}, 12000, p.name || 'Google Gemini');
     return (j.models || [])
       .filter(m => !m.supportedGenerationMethods || m.supportedGenerationMethods.includes('generateContent'))
       .map(m => String(m.name || '').replace(/^models\//, ''))
       .filter(Boolean);
   }
   if (p.type === 'anthropic') {
-    const j = await fetchJson(`${base}/models`, { headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' } }, 30000, p.name || 'Anthropic Claude');
+    const j = await fetchJson(`${base}/models`, { headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' } }, 12000, p.name || 'Anthropic Claude');
     return (j.data || []).map(m => m.id);
   }
-  const j = await fetchJson(`${base}/models`, { headers: { Authorization: `Bearer ${key}` } }, 30000, p.name || 'provedor');
+  const j = await fetchJson(`${base}/models`, { headers: { Authorization: `Bearer ${key}` } }, 12000, p.name || 'provedor');
   return (j.data || []).map(m => m.id);
 }
 
@@ -148,7 +164,7 @@ export async function testProvider(p) {
       { ...p, model: suggested },
       [{ role: 'user', content: 'Responda só: ok' }],
       null,
-      { attemptTimeoutMs: 20000 },
+      {},
     );
     const used = probe.modelUsed;
     return {
@@ -160,7 +176,11 @@ export async function testProvider(p) {
       modelUsed: used,
       note: used === wanted
         ? `Chave válida. Modelo ${used} respondeu e está pronto para conversar.`
-        : `Chave válida! O modelo ${wanted} estava ${probe.fallbackReason === 'busy' ? 'sobrecarregado' : 'indisponível'}, então troquei para ${used}, que respondeu.`,
+        : probe.fallbackReason === 'busy' || probe.fallbackReason === 'slow'
+          ? `Chave válida! O modelo ${probe.fellBackFrom || wanted} estava sobrecarregado, então troquei para ${used}, que respondeu.`
+          : !available
+            ? `Chave válida! O modelo ${wanted} não está disponível na sua chave, então troquei para ${used}, que respondeu.`
+            : `Chave válida! Para responder rápido, deixei o modelo ${used}, que respondeu.`,
     };
   } catch (e) {
     if (e.code === 'all_models_busy') {
@@ -172,7 +192,7 @@ export async function testProvider(p) {
         models: models.slice(0, 60),
         model: wanted,
         modelAvailable: available,
-        suggestedModel: suggested,
+        suggestedModel: p.type === 'gemini' ? GEMINI_DEFAULT_MODEL : suggested,
         note: 'Chave válida e salva! Os modelos gratuitos estão sobrecarregados neste momento, mas na conversa eu tento outros modelos automaticamente. Manda um “oi” daqui a pouquinho.',
       };
     }
@@ -217,6 +237,11 @@ export function validateByok(byok) {
     type, baseUrl, model,
     apiKey: String(byok.apiKey).trim(),
     temperature: byok.temperature, maxTokens: byok.maxTokens,
+    // Modelos que o aparelho marcou como lotados recentemente (cooldown):
+    // a cadeia pula esses modelos nesta mensagem.
+    cooldownModels: Array.isArray(byok.cooldownModels)
+      ? byok.cooldownModels.map(m => String(m).replace(/^models\//, '').slice(0, 80)).slice(0, 12)
+      : [],
   };
 }
 
@@ -230,7 +255,7 @@ function openAiMessages(messages) {
   });
 }
 
-const SYSTEM = 'Você é a RAEL.AI, assistente em português brasileiro. Seja útil, direto e honesto sobre limitações. Responda em pt-BR.';
+const SYSTEM = RAEL_SYSTEM_PROMPT;
 
 /**
  * Chat com streaming. onToken(textoParcial) conforme chega.
@@ -291,103 +316,262 @@ export async function chatStream(p, messages, onToken, { signal } = {}) {
 }
 
 /**
- * Modelos a tentar, em ordem: o escolhido primeiro, depois os equivalentes
- * do mesmo provedor (sem repetir). Gemini usa a cadeia Flash/Flash-Lite;
- * outros provedores usam a lista do preset (identificado pelo presetId ou
- * pela URL oficial). Sem lista, só o modelo escolhido (com 1 retry).
+ * Modelos a tentar, em ordem, sem repetir e pulando os que estão em
+ * cooldown (lotados recentemente). Gemini: velocidade primeiro — se o modelo
+ * salvo for um Flash grande (3.6/3.8, os que lotam), a cadeia começa direto
+ * pelos Flash-Lite, sem ping-pong entre os grandes; se o salvo já for lite,
+ * ele vai primeiro. Modelo digitado fora da lista vai primeiro (escolha do
+ * usuário), seguido dos lite. Outros provedores: escolhido + lista do preset.
  */
-export function fallbackChain(p) {
+export function fallbackChain(p, { cooldown = p.cooldownModels || [] } = {}) {
   const chosen = String(p.model || '').replace(/^models\//, '');
-  let equivalents = [];
+  let chain;
   if (p.type === 'gemini') {
-    equivalents = GEMINI_FALLBACK_MODELS;
+    if (!GEMINI_FALLBACK_MODELS.includes(chosen)) {
+      chain = [chosen, ...GEMINI_FALLBACK_MODELS];
+    } else if (/flash-lite/i.test(chosen)) {
+      chain = [chosen, ...GEMINI_FALLBACK_MODELS.filter(m => m !== chosen)];
+    } else {
+      chain = [...GEMINI_FALLBACK_MODELS];
+    }
   } else {
     const preset = PRESETS.find(x => x.id === p.presetId)
       || PRESETS.find(x => x.baseUrl && trim(x.baseUrl) === trim(p.baseUrl));
-    equivalents = preset?.models || [];
+    chain = [chosen, ...(preset?.models || []).filter(m => m && m !== chosen)];
   }
-  const chain = [chosen, ...equivalents.filter(m => m && m !== chosen)];
-  return chain.slice(0, 5); // no máximo 5 tentativas
+  const cooling = new Set(cooldown);
+  const available = chain.filter(m => m && !cooling.has(m));
+  // Se estiver tudo em cooldown, tenta mesmo assim (melhor que não responder).
+  return (available.length ? available : chain).slice(0, 5);
 }
+
+/* ---------- Cooldown de modelo lotado (memória do servidor) ----------
+ * Quando um modelo falha por sobrecarga/limite/demora, ele fica de fora das
+ * próximas mensagens por ~10 min (chave identificada só por hash, nunca
+ * gravada). O aparelho também guarda o cooldown e manda em cooldownModels,
+ * então funciona mesmo após o servidor gratuito reiniciar. */
+const cooldownStore = new Map(); // hash -> Map(modelo -> até quando)
+const cooldownMs = () => Number(process.env.RAEL_MODEL_COOLDOWN_MS ?? 10 * 60 * 1000);
+function cooldownKey(p) {
+  return createHash('sha256').update(`${trim(p.baseUrl)}|${p.apiKey || p.encryptedKey || ''}`).digest('hex');
+}
+export function modelCooldowns(p) {
+  const entry = cooldownStore.get(cooldownKey(p));
+  if (!entry) return [];
+  const now = Date.now();
+  for (const [model, until] of entry) if (until <= now) entry.delete(model);
+  return [...entry.keys()];
+}
+function markCooldown(p, model) {
+  const key = cooldownKey(p);
+  if (cooldownStore.size > 1000) cooldownStore.clear();
+  const entry = cooldownStore.get(key) || new Map();
+  entry.set(model, Date.now() + cooldownMs());
+  cooldownStore.set(key, entry);
+}
+function clearCooldown(p, model) {
+  cooldownStore.get(cooldownKey(p))?.delete(model);
+}
+/** Só para testes: limpa a memória de cooldown entre cenários. */
+export function clearModelCooldowns() { cooldownStore.clear(); }
 
 const RETRYABLE = new Set(['rate_limit', 'provider_down', 'timeout', 'network', 'model_unavailable', 'empty']);
 function isRetryable(e) {
   return RETRYABLE.has(e.code) || [429, 500, 502, 503, 504, 404].includes(e.status);
 }
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const abortError = () => Object.assign(new Error('Cancelado.'), { name: 'AbortError' });
 
 /**
- * Chat com troca automática de modelo. Se o modelo escolhido estiver
- * sobrecarregado (503/500), no limite gratuito (429), demorar demais ou não
- * existir na chave (404), tenta os próximos modelos equivalentes sozinho,
- * avisando pelo onStatus. Timeout por tentativa até o primeiro pedaço da
- * resposta, para a tela não travar. Se já chegou texto, não troca (evita
- * resposta duplicada). Retorna { text, modelUsed, fellBackFrom, fallbackReason, attempts }.
+ * Chat rápido com troca automática de modelo e corrida paralela (hedging):
+ *  - começa pelo modelo mais rápido da cadeia (Flash-Lite no Gemini);
+ *  - se um modelo falhar (503/429/404/timeout), o próximo entra na hora;
+ *  - se o primeiro não mandar o primeiro pedaço em ~4s, o próximo é
+ *    disparado em paralelo e quem responder primeiro vence — os demais são
+ *    cancelados e o texto deles é descartado (nunca duplica);
+ *  - timeout curto (~10s) até o primeiro pedaço de cada tentativa;
+ *  - modelo que falhou/demorou entra em cooldown de ~10 min e é pulado nas
+ *    próximas mensagens; o que respondeu rápido vira o modelo salvo.
+ * Retorna { text, modelUsed, fellBackFrom, fallbackReason, attempts, failedModels }.
  */
-export async function chatWithFallback(p, messages, onToken, { signal, onStatus, attemptTimeoutMs = 30000 } = {}) {
-  const chain = fallbackChain(p);
-  const original = chain[0];
+export async function chatWithFallback(p, messages, onToken, { signal, onStatus, attemptTimeoutMs, hedgeDelayMs } = {}) {
+  const timeoutMs = attemptTimeoutMs ?? Number(process.env.RAEL_ATTEMPT_TIMEOUT_MS ?? 10000);
+  const hedgeMs = hedgeDelayMs ?? Number(process.env.RAEL_HEDGE_DELAY_MS ?? 4000);
+  const chain = fallbackChain(p, {
+    cooldown: [...(p.cooldownModels || []), ...modelCooldowns(p)],
+  });
   const name = p.name || 'provedor';
-  const delayMs = Number(process.env.RAEL_FALLBACK_DELAY_MS ?? 700);
-  let lastError = null;
-  let reason = null;
-  // Sem modelos alternativos: uma segunda chance no mesmo modelo após espera.
-  const attempts = chain.length > 1 ? chain : [chain[0], chain[0]];
+  // Sem modelos alternativos: uma segunda chance no mesmo modelo.
+  const models = chain.length > 1 ? chain : [chain[0], chain[0]];
 
-  for (let i = 0; i < attempts.length; i++) {
-    const model = attempts[i];
-    if (signal?.aborted) throw Object.assign(new Error('Cancelado.'), { name: 'AbortError' });
-    if (i > 0) {
-      onStatus?.(model === attempts[i - 1]
-        ? `O ${name} está sobrecarregado agora. Tentando de novo…`
-        : reason === 'unavailable'
-          ? `O modelo ${attempts[i - 1]} não está disponível na sua chave. Tentando com ${model}…`
-          : `O modelo ${attempts[i - 1]} está sobrecarregado agora. Tentando com ${model}…`);
-      if (delayMs > 0) await sleep(delayMs * i);
-    }
-    let emitted = false;
-    const ctrl = new AbortController();
-    const onAbort = () => ctrl.abort();
-    signal?.addEventListener('abort', onAbort, { once: true });
-    let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, attemptTimeoutMs);
-    const track = (t) => {
-      if (!emitted) { emitted = true; clearTimeout(timer); }
-      onToken?.(t);
+  const started = [];
+  const active = new Set();
+  const failedModels = [];
+  let winner = null;
+  let lastError = null;
+  let fatalError = null;
+  let reason = null;
+  let nextIndex = 0;
+
+  const noteFailure = (model, e) => {
+    lastError = e;
+    reason = (e.code === 'model_unavailable' || e.status === 404) ? 'unavailable' : 'busy';
+    if (!failedModels.includes(model)) failedModels.push(model);
+    markCooldown(p, model);
+  };
+
+  function startAttempt() {
+    const model = models[nextIndex++];
+    const attempt = {
+      model, ctrl: new AbortController(), buffer: [], settled: false,
+      timedOut: false, startedAt: Date.now(), firstResolve: null, first: null, done: null,
     };
-    try {
-      const text = await chatStream({ ...p, model }, messages, track, { signal: ctrl.signal });
-      if (!text.trim()) throw new ProviderError('A IA respondeu vazio.', { code: 'empty' });
-      return {
-        text,
-        modelUsed: model,
-        fellBackFrom: model !== original ? original : null,
-        fallbackReason: model !== original ? reason : null,
-        attempts: attempts.slice(0, i + 1),
-      };
-    } catch (e) {
-      if (signal?.aborted) throw e;
-      if (timedOut && !emitted) {
-        e = new ProviderError(`O modelo ${model} demorou demais para responder.`, { code: 'timeout' });
+    attempt.first = new Promise(r => { attempt.firstResolve = r; });
+    const timer = setTimeout(() => { attempt.timedOut = true; attempt.ctrl.abort(); }, timeoutMs);
+    const track = (t) => {
+      if (winner === attempt) { onToken?.(t); return; }
+      attempt.buffer.push(t);
+      if (attempt.buffer.length === 1) {
+        clearTimeout(timer);
+        attempt.firstResolve(attempt);
       }
-      lastError = e;
-      reason = (e.code === 'model_unavailable' || e.status === 404) ? 'unavailable' : 'busy';
-      // Já chegou texto ou erro que trocar de modelo não resolve (chave
-      // inválida, sem permissão…): para por aqui.
-      if (emitted || !isRetryable(e)) throw e;
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-    }
+    };
+    attempt.done = (async () => {
+      try {
+        const text = await chatStream({ ...p, model }, messages, track, { signal: attempt.ctrl.signal });
+        if (!text.trim()) throw new ProviderError('A IA respondeu vazio.', { code: 'empty' });
+        return { attempt, ok: true, text };
+      } catch (e) {
+        if (attempt.timedOut && !attempt.buffer.length && winner !== attempt) {
+          e = new ProviderError(`O modelo ${model} demorou demais para responder.`, { code: 'timeout' });
+        }
+        return { attempt, ok: false, error: e };
+      } finally {
+        attempt.settled = true;
+        clearTimeout(timer);
+      }
+    })();
+    started.push(model);
+    active.add(attempt);
+    return attempt;
   }
 
-  // Todos os modelos tentados falharam por sobrecarga/limite/indisponível.
-  const tried = [...new Set(attempts)].length;
-  if (reason === 'unavailable') throw lastError;
-  throw new ProviderError(
-    `Os modelos do ${name} estão sobrecarregados neste momento — tentei ${tried} ${tried === 1 ? 'modelo' : 'modelos'} e nenhum respondeu. Isso é comum no plano gratuito em horário de pico. Espere um minutinho e toque em “Tentar de novo”.`,
-    { status: lastError?.status || 503, code: 'all_models_busy' },
-  );
+  const abortOthers = (except) => {
+    for (const a of active) {
+      if (a === except) continue;
+      // Perdedor da corrida que ainda não tinha falhado: estava lento,
+      // então entra em cooldown para a próxima mensagem ir direto ao bom.
+      if (!a.settled && !failedModels.includes(a.model)) {
+        failedModels.push(a.model);
+        markCooldown(p, a.model);
+        if (!reason) reason = 'slow';
+      }
+      a.ctrl.abort();
+    }
+  };
+
+  try {
+    while (!winner) {
+      if (signal?.aborted) throw abortError();
+      if (!active.size) {
+        if (nextIndex >= models.length) break;
+        startAttempt();
+      }
+      const racers = [];
+      for (const a of active) {
+        racers.push(a.first.then(attempt => ({ kind: 'token', attempt })));
+        racers.push(a.done.then(result => ({ kind: 'done', result })));
+      }
+      // Hedging: se a tentativa mais recente passar de hedgeMs sem o
+      // primeiro pedaço, dispara a próxima em paralelo.
+      if (nextIndex < models.length && active.size) {
+        const latest = [...active].at(-1);
+        const wait = Math.max(0, latest.startedAt + hedgeMs - Date.now());
+        racers.push(new Promise(r => setTimeout(() => r({ kind: 'hedge' }), wait).unref?.()));
+      }
+      if (signal) {
+        racers.push(new Promise(r => {
+          if (signal.aborted) r({ kind: 'abort' });
+          else signal.addEventListener('abort', () => r({ kind: 'abort' }), { once: true });
+        }));
+      }
+      const event = await Promise.race(racers);
+
+      if (event.kind === 'abort') throw abortError();
+
+      if (event.kind === 'hedge') {
+        const slow = [...active].at(-1);
+        const next = models[nextIndex];
+        onStatus?.(`O modelo ${slow.model} está demorando. Tentando com ${next} ao mesmo tempo…`);
+        startAttempt();
+        continue;
+      }
+
+      if (event.kind === 'token') {
+        winner = event.attempt;
+        // Entrega o que o vencedor já tinha mandado e cancela os demais.
+        for (const t of winner.buffer) onToken?.(t);
+        winner.buffer = [];
+        abortOthers(winner);
+        break;
+      }
+
+      // event.kind === 'done' sem ter vencido (falha ou vazio)
+      const { attempt, ok, error } = event.result;
+      active.delete(attempt);
+      if (ok) { // respondeu sem token rastreado (não deve acontecer)
+        winner = attempt;
+        abortOthers(winner);
+        winner.text = event.result.text;
+        break;
+      }
+      if (signal?.aborted) throw abortError();
+      noteFailure(attempt.model, error);
+      if (!isRetryable(error)) fatalError = error;
+      if (!isRetryable(error) && !active.size) {
+        // Trocar de modelo não resolve (chave inválida etc.) e ninguém mais
+        // está correndo em paralelo: para por aqui.
+        abortOthers(null);
+        throw error;
+      }
+      if (!active.size && nextIndex < models.length) {
+        const next = models[nextIndex];
+        onStatus?.(next === attempt.model
+          ? `O ${name} está sobrecarregado agora. Tentando de novo…`
+          : reason === 'unavailable'
+            ? `O modelo ${attempt.model} não está disponível na sua chave. Tentando com ${next}…`
+            : `Modelo lotado, trocando para ${next}…`);
+        startAttempt();
+      }
+    }
+  } catch (e) {
+    abortOthers(null);
+    throw e;
+  }
+
+  if (!winner) {
+    const tried = [...new Set(started)].length;
+    if (fatalError) { fatalError.failedModels = failedModels; throw fatalError; }
+    if (reason === 'unavailable' && lastError) {
+      lastError.failedModels = failedModels;
+      throw lastError;
+    }
+    throw new ProviderError(
+      `Os modelos do ${name} estão sobrecarregados neste momento — tentei ${tried} ${tried === 1 ? 'modelo' : 'modelos'} e nenhum respondeu. Isso é comum no plano gratuito em horário de pico. Espere um minutinho e toque em “Tentar de novo”.`,
+      { status: lastError?.status || 503, code: 'all_models_busy', failedModels },
+    );
+  }
+
+  const result = winner.text !== undefined ? { ok: true, text: winner.text } : await winner.done;
+  if (!result.ok) throw result.error; // quebrou no meio do streaming: não duplica
+  clearCooldown(p, winner.model);
+  return {
+    text: result.text,
+    modelUsed: winner.model,
+    fellBackFrom: winner.model !== models[0] ? models[0] : null,
+    fallbackReason: winner.model !== models[0] ? (reason || 'slow') : null,
+    attempts: started,
+    failedModels,
+  };
 }
 
 async function readSse(res, extract, onToken) {
