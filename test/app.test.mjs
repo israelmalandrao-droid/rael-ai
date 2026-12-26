@@ -138,11 +138,11 @@ async function chatPublic(payload) {
 
 /* ---------- Testes ---------- */
 
-test('health responde v0.3.1 com BYOK e acesso a sites', async () => {
+test('health responde v0.3.2 com BYOK e acesso a sites', async () => {
   const { status, body } = await apiPublic('/api/health');
   assert.equal(status, 200);
   assert.equal(body.ok, true);
-  assert.equal(body.version, '0.3.1');
+  assert.equal(body.version, '0.3.2');
   assert.equal(body.byok, true);
   assert.equal(body.web, true);
 });
@@ -697,7 +697,7 @@ test('identidade inclui acesso a sites, pesquisa e login manual', () => {
 /* ---------- Playwright fake (Browserless sem token real) ---------- */
 function fakePlaywright() {
   const calls = {
-    endpoints: [], clicks: [], fills: [], types: [], keys: [], wheels: [], gotos: [],
+    endpoints: [], clicks: [], taps: [], fills: [], types: [], insertTexts: [], keys: [], wheels: [], wheelEvents: [], moves: [], gotos: [],
     addedCookies: [], initScripts: [], contextsCreated: [],
   };
   const state = {
@@ -705,6 +705,7 @@ function fakePlaywright() {
     cookies: [{ name: 'sessao', value: 'cookie-fake', domain: 'www.instagram.com', path: '/' }],
     failNextConnect: false,
     connections: [],
+    focused: { focused: true, editable: true, password: false, tag: 'input', type: 'text' },
     observation: {
       title: 'Loja Fake', text: 'Loja fake com fone bluetooth por R$ 199.',
       elements: [], hasPasswordField: false, loginDetected: false, captcha: false, verification: false,
@@ -735,6 +736,7 @@ function fakePlaywright() {
       reload: async () => { assertOpen(); },
       evaluate: async (fn, arg) => {
         assertOpen();
+        if (arg?.raelFocused) return { ...state.focused };
         if (arg !== undefined) {
           const el = state.observation.elements.find(e => e.index === Number(arg));
           return Boolean(el?.password);
@@ -747,13 +749,18 @@ function fakePlaywright() {
           fill: async (text) => { assertOpen(); calls.fills.push({ selector, text }); },
         }),
       }),
+      viewportSize: () => ({ width: 430, height: 932 }),
+      touchscreen: {
+        tap: async (x, y) => { assertOpen(); calls.taps.push({ x, y }); calls.clicks.push({ x, y }); },
+      },
       mouse: {
         click: async (x, y) => { assertOpen(); calls.clicks.push({ x, y }); },
-        move: async () => { assertOpen(); },
-        wheel: async (x, y) => { assertOpen(); calls.wheels.push(y); },
+        move: async (x, y) => { assertOpen(); calls.moves.push({ x, y }); },
+        wheel: async (x, y) => { assertOpen(); calls.wheels.push(y); calls.wheelEvents.push({ x, y }); },
       },
       keyboard: {
         type: async (text) => { assertOpen(); calls.types.push(text); },
+        insertText: async (text) => { assertOpen(); calls.insertTexts.push(text); },
         press: async (key) => { assertOpen(); calls.keys.push(key); },
       },
     };
@@ -826,14 +833,14 @@ test('navegador real Browserless: sessão, screenshot, clique manual e digitaç�
 
     await apiPublic(`/api/browser/${id}/mode`, { method: 'POST', body: JSON.stringify({ mode: 'manual' }) });
     const clicked = await apiPublic(`/api/browser/${id}/act`, {
-      method: 'POST', body: JSON.stringify({ manual: true, action: { type: 'click', x: 640, y: 400 } }),
+      method: 'POST', body: JSON.stringify({ manual: true, action: { type: 'click', x: 215, y: 400 } }),
     });
     assert.equal(clicked.status, 200);
-    assert.deepEqual(fake.calls.clicks.at(-1), { x: 640, y: 400 });
+    assert.deepEqual(fake.calls.clicks.at(-1), { x: 215, y: 400 });
     await apiPublic(`/api/browser/${id}/act`, {
       method: 'POST', body: JSON.stringify({ manual: true, action: { type: 'type', text: 'israel' } }),
     });
-    assert.equal(fake.calls.types.at(-1), 'israel');
+    assert.equal(fake.calls.insertTexts.at(-1), 'israel');
     await apiPublic(`/api/browser/${id}/act`, {
       method: 'POST', body: JSON.stringify({ manual: true, action: { type: 'scroll', dy: 650 } }),
     });
@@ -1057,7 +1064,8 @@ test('interface tem cartão espelhado no chat e mesma sessão na aba Sites', asy
   const js = await (await fetch(base + '/app.js')).text();
   const css = await (await fetch(base + '/styles.css')).text();
   assert.match(html, /id="sitesBrowserCard"/);
-  assert.match(html, /RAEL\.AI 0\.3\.1/);
+  assert.match(html, /RAEL\.AI 0\.3\.2/);
+  assert.match(html, /browser-touch\.js/);
   assert.match(js, /createBrowserCard\('chat'\)/);
   assert.match(js, /createBrowserCard\('sites'\)/);
   assert.match(js, /mountChatBrowserCard\(bubble\)/);
@@ -1066,8 +1074,106 @@ test('interface tem cartão espelhado no chat e mesma sessão na aba Sites', asy
   assert.match(js, /⏹ Encerrar/);
   assert.match(js, /Digitar na página/);
   assert.match(js, /▶ Abrir navegador real/);
-  assert.match(js, /setInterval\(\(\) => \{\s*if \(browserId && browserMirrorVisible\(\)\) refreshBrowserMirror\(\);/);
-  assert.match(js, /\}, 1500\);/);
+  assert.match(js, /setInterval\(\(\) => \{\s*if \(browserId && browserMirrorVisible\(\) && !browserGestureActive\) refreshBrowserMirror\(\);/);
+  assert.match(js, /\}, 1200\);/);
   assert.match(css, /\.browser-live-card/);
   assert.match(css, /\.browser-live-screen\.manual/);
+  assert.match(css, /touch-action: none/);
+  assert.match(js, /pointerdown/);
+  assert.match(js, /pointermove/);
+  assert.match(js, /pointerup/);
+  assert.match(js, /⌫ Apagar/);
+  assert.match(js, /Digitando na página/);
+});
+
+function loadBrowserTouch() {
+  const code = fs.readFileSync(new URL('../public/browser-touch.js', import.meta.url), 'utf8');
+  const fakeWindow = {};
+  const fakeModule = { exports: {} };
+  new Function('window', 'module', code)(fakeWindow, fakeModule);
+  return fakeModule.exports;
+}
+
+test('toque no espelhamento: coordenadas em vários tamanhos e bordas', () => {
+  const touch = loadBrowserTouch();
+  const viewport = { width: 430, height: 932 };
+
+  // Celular: imagem exibida menor que o viewport remoto.
+  let point = touch.mapPoint({
+    clientX: 110, clientY: 326,
+    rect: { left: 10, top: 20, width: 200, height: 612 },
+    natural: viewport, viewport,
+  });
+  // object-fit contain: conteúdo tem ~200x433, centralizado verticalmente.
+  assert.equal(point.inside, true);
+  assert.equal(point.x, 215);
+  assert.ok(Math.abs(point.y - 466) <= 2);
+
+  // Desktop/tablet: imagem maior, screenshot retina 2x.
+  point = touch.mapPoint({
+    clientX: 530, clientY: 982,
+    rect: { left: 100, top: 50, width: 860, height: 1864 },
+    natural: { width: 860, height: 1864 }, viewport,
+  });
+  assert.deepEqual({ x: point.x, y: point.y, inside: point.inside }, { x: 215, y: 466, inside: true });
+
+  // Toque na faixa vazia (letterbox) é detectado; bordas são limitadas.
+  point = touch.mapPoint({
+    clientX: 110, clientY: 30,
+    rect: { left: 10, top: 20, width: 200, height: 612 },
+    natural: viewport, viewport,
+  });
+  assert.equal(point.inside, false);
+  point = touch.mapPoint({
+    clientX: 9999, clientY: 9999,
+    rect: { left: 0, top: 0, width: 215, height: 466 },
+    natural: viewport, viewport,
+  });
+  assert.deepEqual({ x: point.x, y: point.y }, { x: 429, y: 931 });
+});
+
+test('toque curto clica e arrasto rola; diferença de texto para digitar', () => {
+  const touch = loadBrowserTouch();
+  assert.equal(touch.classifyGesture({ dx: 3, dy: -4, duration: 180 }), 'tap');
+  assert.equal(touch.classifyGesture({ dx: 2, dy: -80, duration: 220 }), 'drag');
+  assert.equal(touch.classifyGesture({ dx: 0, dy: 0, duration: 900 }), 'long-press');
+  assert.deepEqual(touch.scrollFromDrag({ dx: 20, dy: -100 }), { dx: -20, dy: 100 });
+  assert.deepEqual(touch.diffText('israe', 'israel'), { backspaces: 0, insert: 'l', prefix: 5, suffix: 0 });
+  assert.deepEqual(touch.diffText('israel', 'israe'), { backspaces: 1, insert: '', prefix: 5, suffix: 0 });
+  assert.deepEqual(touch.diffText('acao', 'ação'), { backspaces: 3, insert: 'ção', prefix: 1, suffix: 0 });
+});
+
+test('controle manual: clique, rolagem por arrasto e digitação com foco', async () => {
+  const fake = fakePlaywright();
+  nav.setPlaywrightForTests(fake);
+  try {
+    const started = await nav.startSession({ browserlessToken: 'token-fake', url: 'https://www.instagram.com/' });
+    nav.setMode(started.id, 'manual');
+
+    const clicked = await nav.act(started.id, { type: 'click', x: 9999, y: -20 }, true);
+    assert.deepEqual(fake.calls.taps.at(-1), { x: 429, y: 0 });
+    assert.equal(clicked.actionResult.focused.editable, true);
+
+    await nav.act(started.id, { type: 'scroll', dx: -30, dy: 420, x: 215, y: 466 }, true);
+    assert.deepEqual(fake.calls.moves.at(-1), { x: 215, y: 466 });
+    assert.deepEqual(fake.calls.wheelEvents.at(-1), { x: -30, y: 420 });
+
+    await nav.act(started.id, { type: 'type', text: 'ação @israel', requireFocused: true }, true);
+    assert.equal(fake.calls.insertTexts.at(-1), 'ação @israel');
+    await nav.act(started.id, { type: 'key', key: 'Backspace', requireFocused: true }, true);
+    await nav.act(started.id, { type: 'key', key: 'Enter', requireFocused: true }, true);
+    assert.deepEqual(fake.calls.keys.slice(-2), ['Backspace', 'Enter']);
+
+    fake.state.focused = { focused: false, editable: false, password: false, tag: 'body', type: '' };
+    await assert.rejects(
+      () => nav.act(started.id, { type: 'type', text: 'senha-nao-pode-ir', requireFocused: true }, true),
+      (error) => {
+        assert.equal(error.code, 'no_focused_field');
+        assert.match(error.message, /Toque primeiro no campo da página/);
+        assert.doesNotMatch(error.message, /senha-nao-pode-ir/);
+        return true;
+      },
+    );
+    assert.ok(!fake.calls.insertTexts.includes('senha-nao-pode-ir'));
+  } finally { nav.setPlaywrightForTests(null); }
 });
