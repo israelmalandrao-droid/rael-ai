@@ -299,3 +299,25 @@ Correção a partir do relato real no celular (“dá pra assumir o navegador, s
 ## v0.3.3 — pesquisa na web que não desiste + markdown bonito
 
 Correção a partir do print real no celular: “Pesquise Facebook no Google” retornava “a busca falhou (os buscadores gratuitos recusaram…)” e as respostas mostravam markdown cru (`**negrito**`). Causa provável: DuckDuckGo/Bing recusam o IP do servidor gratuito (Render). Agora a busca tenta 8 rotas públicas sem chave em ordem — Mojeek → DuckDuckGo → Brave Search → Ecosia → Bing → Yahoo Search → DuckDuckGo Lite → Startpage — com User-Agent de navegador comum, pt-BR, timeout de 6s por rota, detecção de recusa (403/captcha/vazio) e log de qual rota funcionou (sem a consulta). Se todas recusarem e houver token Browserless, a busca abre no Google (se ele pediu Google) ou Bing pelo navegador real, extrai os resultados da página observada, cita as fontes e pausa para takeover em captcha/consentimento. Pedidos de site conhecido (Facebook, Instagram, YouTube, WhatsApp Web, Gmail, Google, TikTok, X/Twitter, Mercado Livre, Amazon, Shopee, Netflix, Spotify, GitHub) abrem direto a URL oficial no navegador real — ou no leitor, sem token — em vez de depender de busca. O chat ganhou renderizador de markdown próprio e seguro (`public/markdown.js`): negrito, itálico, código, títulos, listas (preservando o número inicial) e links só http/https, com escape total de HTML (sem XSS do modelo/páginas). Testes novos: parsers dos 6 buscadores com HTML fake, cadeia caindo 403 → captcha → sucesso, atalho do Facebook abrindo facebook.com com cartão ao vivo, busca pelo navegador real citando fonte e markdown sem `**`/sem XSS. Screenshot mobile 390×844 conferido: título, lista numerada, bullets com negrito e links clicáveis legíveis. `npm test`: 52/52 passando. Não testado com token/chave reais nem publicado nesta etapa.
+
+## v0.3.4 — captcha menos frequente e resolução manual que funciona
+
+Relato do Israel: “Toda vez que entra na internet pede o captcha, eu
+seleciono tudo e dá erro, por quê?” Causas atacadas sem nenhum contorno de
+segurança (sem resolvedor de captcha, sem stealth, sem proxy para mascarar
+IP): (1) a busca pelo navegador real podia abrir o Google, o buscador que
+mais desafia servidor/automação — agora a pesquisa usa primeiro a cadeia
+de buscadores/leitor e sites conhecidos direto, e o navegador real é
+último recurso com aviso, preferindo Mojeek e depois Bing; (2) durante a
+resolução, polling/observação e a expiração da sessão gratuita (~2 min)
+podiam reiniciar a página e invalidar a seleção — agora o captcha
+detectado congela o agente, mantém a mesma sessão com espelhamento leve e
+mais nítido (qualidade 88), botão “Atualizar tela” que só tira screenshot
+sem recarregar, dica e contagem com aviso; se expirar mesmo assim, restaura
+cookies/URL, mantém o controle manual e explica que pode pedir de novo;
+(3) sessão configurada em pt-BR/America/Sao_Paulo para coerência de
+idioma/região. Mensagem honesta na tela: o site desconfia porque o
+navegador fica num servidor, não no celular dele. Testes novos com fakes:
+busca sem Google, agente congelado e toque manual chegando à página,
+expiração durante o captcha restaurando e avisando, interface do captcha.
+55/55 testes passando. Nada publicado nesta etapa.

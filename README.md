@@ -186,3 +186,21 @@ Dockerfile         backend + Chromium para container/VM
 - Atalhos de sites conhecidos: “Pesquise Facebook no Google”, “abra o YouTube”, “entre no meu Gmail” abrem direto o endereço oficial no navegador real (ou no leitor, sem token), sem depender de buscador.
 - Respostas formatadas de verdade no chat: **negrito**, listas, títulos e links clicáveis, sem `**` cru e sem HTML do modelo virar código na tela.
 - 52/52 testes passando.
+
+## v0.3.4
+
+- Pesquisa no chat nunca começa pelo Google (o que mais pede captcha para
+  servidor/automação): primeiro a cadeia de buscadores/leitor e sites
+  conhecidos direto; buscador no navegador real só como último recurso,
+  com aviso prévio, preferindo Mojeek e depois Bing.
+- Captcha detectado congela o agente: nenhuma ação/observação da automação
+  mexe na página enquanto o Israel resolve no controle manual. A mesma
+  sessão é mantida, com espelhamento leve e mais nítido, botão
+  “↻ Atualizar tela” (só screenshot, sem recarregar a página), dica na tela
+  e contagem da sessão gratuita com aviso quando está perto de reiniciar.
+- Se a sessão gratuita expirar durante a verificação, ela volta para a
+  mesma página com cookies restaurados, continua no controle manual e
+  avisa que o site pode pedir o captcha de novo.
+- Sessão do navegador em pt-BR e fuso America/Sao_Paulo (localização
+  legítima e coerente). Nenhum contorno de captcha: quem resolve é o Israel.
+- 55/55 testes passando.
